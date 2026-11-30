@@ -228,6 +228,60 @@ describe("HimalayasAdapter", () => {
     ]);
   });
 
+  test("keeps paging after an empty page when the cursor advances", async () => {
+    const emptyPage = JSON.stringify({ totalCount: 1, nextCursor: "page-2", jobs: [] });
+    const lastPage = JSON.stringify({
+      totalCount: 1,
+      jobs: [
+        {
+          title: "React Engineer",
+          companyName: "Northwind",
+          locationRestrictions: ["Poland"],
+          pubDate: 1796044487,
+          applicationLink: "https://himalayas.app/companies/northwind/jobs/react",
+          guid: "https://himalayas.app/companies/northwind/jobs/react"
+        }
+      ]
+    });
+
+    const fetchHtml = vi.fn().mockResolvedValueOnce(emptyPage).mockResolvedValueOnce(lastPage);
+    const config = {
+      enabled: true,
+      baseUrl: "https://himalayas.app",
+      maxListings: 10,
+      filters: { keywords: ["react"] } satisfies HimalayasSearchFilters
+    };
+
+    const listings = await new HimalayasAdapter().discoverListings(
+      config,
+      fetchHtml as unknown as (url: string) => Promise<string>
+    );
+
+    // An empty page is not the end of the feed: the cursor still pointed forward.
+    expect(fetchHtml).toHaveBeenCalledTimes(2);
+    expect(listings.map((listing) => listing.title)).toEqual(["React Engineer"]);
+  });
+
+  test("returns no cursor when the field is missing or not a string", () => {
+    expect(
+      new HimalayasAdapter().parseApi(JSON.stringify({ jobs: [] })).nextCursor
+    ).toBeUndefined();
+    expect(
+      new HimalayasAdapter().parseApi(JSON.stringify({ jobs: [], nextCursor: 42 })).nextCursor
+    ).toBeUndefined();
+    expect(
+      new HimalayasAdapter().parseApi(JSON.stringify({ jobs: [], nextCursor: "" })).nextCursor
+    ).toBeUndefined();
+  });
+
+  test("rejects a malformed envelope without throwing", () => {
+    for (const body of ["[]", '"text"', "null", '{"jobs": "nope"}', '{"jobs": [null, 5]}']) {
+      const parsed = new HimalayasAdapter().parseApi(body);
+      expect(parsed.listings).toEqual([]);
+      expect(parsed.nextCursor).toBeUndefined();
+    }
+  });
+
   test("evaluates the full location list, not the truncated one, for eligibility", async () => {
     const body = JSON.stringify({
       totalCount: 1,

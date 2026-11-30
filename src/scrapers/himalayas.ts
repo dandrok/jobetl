@@ -96,7 +96,12 @@ export class HimalayasAdapter implements SourceAdapter<"himalayas"> {
       }
     }
 
-    return { listings: [...offers.values()], nextCursor: parsed.nextCursor };
+    // `parsed` stays unknown; the cursor comes off the typed binding and only if
+    // it is actually a non-empty string.
+    const nextCursor =
+      typeof body.nextCursor === "string" && body.nextCursor ? body.nextCursor : undefined;
+
+    return { listings: [...offers.values()], nextCursor };
   }
 
   async discoverListings(
@@ -118,10 +123,6 @@ export class HimalayasAdapter implements SourceAdapter<"himalayas"> {
         headers: { Accept: "application/json" }
       });
       const { listings, nextCursor } = this.parseApi(json);
-
-      if (listings.length === 0) {
-        break;
-      }
 
       for (const listing of listings) {
         if (offers.size >= config.maxListings) {
