@@ -5,6 +5,8 @@ import { JinaReaderClient } from "@jina/client";
 import { DeepSeekMatcher } from "@matching/deepseek-matcher";
 import type { ProgressReporter } from "@progress/single-line-progress-reporter";
 import { createSourceAdapters } from "@scrapers/index";
+import { dedupeAcrossSources } from "@scrapers/fingerprint";
+import { filterListingsBySourceAge } from "@scrapers/recency";
 import { selectSources } from "@scrapers/select";
 import type { SelectedSource, SourceAdapterMap } from "@scrapers/types";
 import { PostgresJobRepository } from "@storage/postgres-job-repository";
@@ -275,7 +277,19 @@ export async function runPipeline(
     });
 
     const discoveredListings = discoveryResults.map((r) => r.listings);
-    const listings = dedupeListings(discoveredListings.flat());
+    const dedupedListings = dedupeListings(discoveredListings.flat());
+    const freshListings = filterListingsBySourceAge(dedupedListings, config.sources);
+    const listings = dedupeAcrossSources(freshListings);
+    const staleDropped = dedupedListings.length - freshListings.length;
+    const duplicatesCollapsed = freshListings.length - listings.length;
+    if (staleDropped > 0) {
+      warnings.push(`Dropped ${staleDropped} listings older than the per-source window.`);
+    }
+    if (duplicatesCollapsed > 0) {
+      warnings.push(
+        `Collapsed ${duplicatesCollapsed} duplicate listings published on several boards.`
+      );
+    }
     snapshot.discovered = listings.length;
     emitSnapshot("start");
     let resumeMarkdownPromise: Promise<string> | undefined;
