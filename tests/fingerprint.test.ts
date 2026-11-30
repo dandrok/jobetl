@@ -1,6 +1,11 @@
 import { describe, expect, test } from "vitest";
 
-import { dedupeAcrossSources, jobFingerprint, normalizeKey } from "@scrapers/fingerprint";
+import {
+  dedupeAcrossSources,
+  jobFingerprint,
+  listingKey,
+  normalizeKey
+} from "@scrapers/fingerprint";
 import type { JobListing } from "@core/types";
 
 function listing(overrides: Partial<JobListing>): JobListing {
@@ -23,6 +28,7 @@ describe("normalizeKey", () => {
   test("folds Polish diacritics", () => {
     expect(normalizeKey("Starszy Programista Frontend")).toBe("programista frontend");
     expect(normalizeKey("Zdalnie")).toBe("");
+    expect(normalizeKey("Inżynier")).toBe("inzynier");
   });
 
   test("keeps a different discipline distinct", () => {
@@ -69,6 +75,36 @@ describe("dedupeAcrossSources", () => {
     const listings = [
       listing({ externalId: "justjoinit:1", title: "Frontend Developer" }),
       listing({ externalId: "justjoinit:2", title: "Frontend Engineer" })
+    ];
+
+    expect(dedupeAcrossSources(listings)).toHaveLength(2);
+  });
+});
+
+describe("listingKey", () => {
+  test("keys on the fingerprint when the employer is known", () => {
+    const a = listing({ externalId: "justjoinit:1", title: "Senior Frontend Developer" });
+    const b = listing({
+      externalId: "nofluffjobs:2",
+      source: "nofluffjobs",
+      title: "Frontend Developer"
+    });
+
+    expect(listingKey(a)).toBe(listingKey(b));
+  });
+
+  test("falls back to externalId when the board omitted the company", () => {
+    const a = listing({ externalId: "remoteok:1", source: "remoteok", company: "Unknown" });
+    const b = listing({ externalId: "remoteok:2", source: "remoteok", company: "unknown" });
+
+    expect(listingKey(a)).not.toBe(listingKey(b));
+    expect(listingKey(a)).toBe("externalId:remoteok:1");
+  });
+
+  test("placeholder companies never collapse two different ads", () => {
+    const listings = [
+      listing({ externalId: "remoteok:1", source: "remoteok", company: "Unknown" }),
+      listing({ externalId: "remoteok:2", source: "remoteok", company: "Unknown" })
     ];
 
     expect(dedupeAcrossSources(listings)).toHaveLength(2);

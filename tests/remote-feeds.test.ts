@@ -184,11 +184,67 @@ describe("HimalayasAdapter", () => {
     expect(listings[0]?.postedAt).toBe(new Date(1796044487 * 1000).toISOString());
   });
 
-  test("stops paging when the cursor stops moving", async () => {
+  test("stops paging when the cursor repeats instead of advancing", async () => {
+    const page = (cursor: string, title: string, slug: string) =>
+      JSON.stringify({
+        totalCount: 2,
+        nextCursor: cursor,
+        jobs: [
+          {
+            title,
+            companyName: "Northwind",
+            locationRestrictions: ["Poland"],
+            categories: ["Full Stack Programming"],
+            pubDate: 1796044487,
+            applicationLink: `https://himalayas.app/companies/northwind/jobs/${slug}`,
+            guid: `https://himalayas.app/companies/northwind/jobs/${slug}`
+          }
+        ]
+      });
+
+    // Page 1 hands back "page-2"; page 2 hands back "page-2" again, so the guard
+    // on a non-advancing cursor is what stops the loop (not the empty-cursor exit).
     const fetchHtml = vi
       .fn()
-      .mockResolvedValueOnce(HIMALAYAS_JSON)
-      .mockResolvedValueOnce(HIMALAYAS_JSON);
+      .mockResolvedValueOnce(page("page-2", "Fullstack Engineer (React/Node)", "one"))
+      .mockResolvedValueOnce(page("page-2", "Fullstack Developer (React)", "two"));
+
+    const config = {
+      enabled: true,
+      baseUrl: "https://himalayas.app",
+      maxListings: 10,
+      filters: { keywords: ["react"] } satisfies HimalayasSearchFilters
+    };
+
+    const listings = await new HimalayasAdapter().discoverListings(
+      config,
+      fetchHtml as unknown as (url: string) => Promise<string>
+    );
+
+    expect(fetchHtml).toHaveBeenCalledTimes(2);
+    expect(listings.map((listing) => listing.title)).toEqual([
+      "Fullstack Engineer (React/Node)",
+      "Fullstack Developer (React)"
+    ]);
+  });
+
+  test("evaluates the full location list, not the truncated one, for eligibility", async () => {
+    const body = JSON.stringify({
+      totalCount: 1,
+      nextCursor: "",
+      jobs: [
+        {
+          title: "Senior React Engineer",
+          companyName: "Wide Open Co",
+          // Poland sits past the summarisation cutoff of three entries.
+          locationRestrictions: ["United States", "Canada", "Brazil", "Poland"],
+          pubDate: 1796044487,
+          applicationLink: "https://himalayas.app/companies/wide/jobs/senior-react",
+          guid: "https://himalayas.app/companies/wide/jobs/senior-react"
+        }
+      ]
+    });
+    const fetchHtml = vi.fn().mockResolvedValue(body);
     const config = {
       enabled: true,
       baseUrl: "https://himalayas.app",
@@ -202,6 +258,6 @@ describe("HimalayasAdapter", () => {
     );
 
     expect(listings).toHaveLength(1);
-    expect(fetchHtml).toHaveBeenCalledTimes(1);
+    expect(listings[0]?.location).toBe("United States, Canada, Brazil +1 more");
   });
 });

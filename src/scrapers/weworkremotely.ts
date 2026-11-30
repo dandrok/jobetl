@@ -56,7 +56,7 @@ export class WeWorkRemotelyAdapter implements SourceAdapter<"weworkremotely"> {
         url,
         title,
         company,
-        location: summariseLocation(region),
+        location: region || undefined,
         tags: category ? [category] : undefined,
         postedAt: toIsoDate(pubDate)
       });
@@ -116,6 +116,8 @@ export class WeWorkRemotelyAdapter implements SourceAdapter<"weworkremotely"> {
     const scrapeTime = Date.now();
     return allOffers.slice(0, config.maxListings).map((offer, index) => ({
       ...offer,
+      // Full region kept until here: eligibility and keyword matching read it.
+      location: summariseLocation(offer.location),
       discoveredAt: new Date(scrapeTime - index * 1000).toISOString()
     }));
   }

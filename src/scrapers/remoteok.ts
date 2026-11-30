@@ -71,7 +71,7 @@ export class RemoteOkAdapter implements SourceAdapter<"remoteok"> {
         title: entry.position,
         company: entry.company ?? "Unknown",
         salaryText,
-        location: summariseLocation(entry.location),
+        location: entry.location?.trim() || undefined,
         tags: entry.tags?.length ? entry.tags : undefined,
         postedAt: toIsoDate(entry.date ?? entry.epoch)
       });
@@ -110,6 +110,8 @@ export class RemoteOkAdapter implements SourceAdapter<"remoteok"> {
     const scrapeTime = Date.now();
     return slice.map((offer, index) => ({
       ...offer,
+      // Full region kept until here: eligibility and keyword matching read it.
+      location: summariseLocation(offer.location),
       discoveredAt: new Date(scrapeTime - index * 1000).toISOString()
     }));
   }

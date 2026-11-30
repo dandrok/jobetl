@@ -50,6 +50,25 @@ export function jobFingerprint(listing: Pick<JobListing, "company" | "title">): 
 }
 
 /**
+ * Companies an adapter had to fall back on when the board omitted the employer.
+ * Two "Unknown" ads with the same title are not the same vacancy.
+ */
+const UNRELIABLE_COMPANIES = new Set(["", "unknown", "n a", "na"]);
+
+/**
+ * Dedupe key for one listing.
+ *
+ * Falls back to `externalId` when the employer is missing or a placeholder, so
+ * records from boards that omit the company cannot collapse into each other.
+ */
+export function listingKey(listing: JobListing): string {
+  const company = normalizeKey(listing.company);
+  return company && !UNRELIABLE_COMPANIES.has(company)
+    ? jobFingerprint(listing)
+    : `externalId:${listing.externalId}`;
+}
+
+/**
  * Collapse the same vacancy discovered on several boards.
  *
  * Keeps the first occurrence, so the source order in config decides which URL
@@ -59,7 +78,7 @@ export function dedupeAcrossSources(listings: JobListing[]): JobListing[] {
   const seen = new Map<string, JobListing>();
 
   for (const listing of listings) {
-    const key = jobFingerprint(listing);
+    const key = listingKey(listing);
     if (!seen.has(key)) {
       seen.set(key, listing);
     }

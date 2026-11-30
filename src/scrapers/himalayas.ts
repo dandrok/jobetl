@@ -40,17 +40,30 @@ export class HimalayasAdapter implements SourceAdapter<"himalayas"> {
   readonly source = "himalayas" as const;
 
   parseApi(json: string): { listings: JobListing[]; nextCursor?: string } {
-    let parsed: HimalayasResponse;
+    let parsed: unknown;
     try {
-      parsed = JSON.parse(json) as HimalayasResponse;
+      parsed = JSON.parse(json);
     } catch {
       Telemetry.recordScrapeZeroYield(this.source, "api");
       return { listings: [] };
     }
 
+    // Validate the envelope before touching it: a non-object body, or `jobs`
+    // that is not an array, must degrade to an empty page rather than throw
+    // and abort the whole run.
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      Telemetry.recordScrapeZeroYield(this.source, "api");
+      return { listings: [] };
+    }
+
+    const body = parsed as HimalayasResponse;
+    const jobs = Array.isArray(body.jobs) ? body.jobs : [];
     const offers = new Map<string, JobListing>();
 
-    for (const job of parsed.jobs ?? []) {
+    for (const job of jobs) {
+      if (typeof job !== "object" || job === null || Array.isArray(job)) {
+        continue;
+      }
       const url = job.applicationLink ?? job.guid;
       if (!url || !job.title) {
         continue;
