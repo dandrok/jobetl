@@ -12,6 +12,7 @@ function response(status: number, body = "ok"): Response {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("fetchText", () => {
@@ -121,19 +122,26 @@ describe("fetchText", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  test("a caller abort during the retry backoff rejects promptly and is not retried", async () => {
+  test("a caller abort during the retry backoff rejects without waiting out the delay", async () => {
+    // Fake timers: the retry delay is 750 ms of real time, and a wall-clock
+    // assertion here fails on a loaded CI runner rather than on a regression.
+    vi.useFakeTimers();
     const fetchMock = vi.fn().mockResolvedValue(response(503));
     vi.stubGlobal("fetch", fetchMock);
     const controller = new AbortController();
-    const started = Date.now();
 
     const promise = fetchText("https://example.com/feed", { signal: controller.signal });
-    // Let the first attempt settle, then cancel inside the 750 ms backoff.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    // Let the first attempt settle so the code is parked inside sleep(750).
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
     controller.abort();
 
+    // Rejects with the delay still un-advanced: nothing left to retry, nothing
+    // left to wait for.
     await expect(promise).rejects.toThrow(/abort/i);
-    expect(Date.now() - started).toBeLessThan(600);
+    expect(vi.getTimerCount()).toBe(0);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

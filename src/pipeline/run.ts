@@ -150,7 +150,7 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
  */
 export async function fetchText(url: string, init?: RequestInit): Promise<string> {
   let lastError: unknown;
-  const callerSignal = init?.signal;
+  const callerSignal = init?.signal ?? undefined;
 
   for (let attempt = 1; attempt <= FETCH_ATTEMPTS; attempt += 1) {
     let status: number | undefined;
