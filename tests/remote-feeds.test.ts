@@ -1,0 +1,207 @@
+import { describe, expect, test, vi } from "vitest";
+
+import { HimalayasAdapter } from "@scrapers/himalayas";
+import { RemoteOkAdapter } from "@scrapers/remoteok";
+import { WeWorkRemotelyAdapter } from "@scrapers/weworkremotely";
+import type {
+  HimalayasSearchFilters,
+  RemoteOkSearchFilters,
+  WeWorkRemotelySearchFilters
+} from "@core/types";
+
+const WWR_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>We Work Remotely: Remote jobs</title>
+    <item>
+      <title>Acme Corp: Senior Frontend Developer</title>
+      <region>Europe Only</region>
+      <category>Full-Stack Programming</category>
+      <pubDate>Wed, 11 Nov 2026 17:01:01 +0000</pubDate>
+      <link>https://weworkremotely.com/remote-jobs/acme-senior-frontend-developer</link>
+    </item>
+    <item>
+      <title>Globex: Head of Sales</title>
+      <region>Anywhere in the World</region>
+      <pubDate>Tue, 10 Nov 2026 09:00:00 +0000</pubDate>
+      <link>https://weworkremotely.com/remote-jobs/globex-head-of-sales</link>
+    </item>
+    <item>
+      <title>TitleWithoutCompany</title>
+      <pubDate>Tue, 10 Nov 2026 09:00:00 +0000</pubDate>
+      <link>https://weworkremotely.com/remote-jobs/no-company</link>
+    </item>
+  </channel>
+</rss>`;
+
+const REMOTEOK_JSON = JSON.stringify([
+  { legal: "API terms" },
+  {
+    id: "1138346",
+    date: "2026-11-29T04:40:42+00:00",
+    company: "Tomra",
+    position: "Senior Frontend Engineer",
+    location: "Worldwide",
+    url: "https://remoteok.com/remote-jobs/tomra-1138346",
+    tags: ["react", "typescript"],
+    salary_min: 60000,
+    salary_max: 90000
+  },
+  {
+    id: "1138347",
+    date: "2026-11-28T04:40:42+00:00",
+    company: "Initech",
+    position: "Account Executive",
+    location: "USA Only",
+    url: "https://remoteok.com/remote-jobs/initech-1138347",
+    tags: ["sales"]
+  }
+]);
+
+const HIMALAYAS_JSON = JSON.stringify({
+  totalCount: 2,
+  nextCursor: "",
+  jobs: [
+    {
+      title: "Fullstack Engineer (React/Node)",
+      companyName: "Northwind",
+      locationRestrictions: ["Poland", "Germany"],
+      categories: ["Full Stack Programming"],
+      pubDate: 1796044487,
+      applicationLink: "https://himalayas.app/companies/northwind/jobs/fullstack-engineer",
+      guid: "https://himalayas.app/companies/northwind/jobs/fullstack-engineer",
+      minSalary: 180000,
+      maxSalary: 240000,
+      currency: "EUR",
+      salaryPeriod: "yearly"
+    },
+    {
+      title: "Nurse Practitioner",
+      companyName: "Clinic Co",
+      locationRestrictions: ["United States"],
+      pubDate: 1796044487,
+      applicationLink: "https://himalayas.app/companies/clinic/jobs/nurse",
+      guid: "https://himalayas.app/companies/clinic/jobs/nurse"
+    }
+  ]
+});
+
+function wwrConfig(overrides: Partial<WeWorkRemotelySearchFilters> = {}) {
+  return {
+    enabled: true,
+    baseUrl: "https://weworkremotely.com",
+    maxListings: 10,
+    filters: { keywords: ["frontend"], ...overrides }
+  };
+}
+
+describe("WeWorkRemotelyAdapter", () => {
+  test("splits 'Company: Role' and reads the pubDate", () => {
+    const listings = new WeWorkRemotelyAdapter().parseFeed(WWR_XML);
+
+    expect(listings).toHaveLength(2);
+    expect(listings[0]).toMatchObject({
+      company: "Acme Corp",
+      title: "Senior Frontend Developer",
+      location: "Europe Only",
+      postedAt: "2026-11-11T17:01:01.000Z"
+    });
+    expect(listings[0]?.externalId).toBe(
+      "weworkremotely:/remote-jobs/acme-senior-frontend-developer"
+    );
+  });
+
+  test("drops an item with no company in the title", () => {
+    const listings = new WeWorkRemotelyAdapter().parseFeed(WWR_XML);
+
+    expect(listings.some((listing) => listing.title === "TitleWithoutCompany")).toBe(false);
+  });
+
+  test("keeps only keyword matches and respects the feed budget", async () => {
+    const fetchHtml = vi.fn().mockResolvedValue(WWR_XML);
+    const listings = await new WeWorkRemotelyAdapter().discoverListings(
+      wwrConfig(),
+      fetchHtml as unknown as (url: string) => Promise<string>
+    );
+
+    expect(listings.map((listing) => listing.title)).toEqual(["Senior Frontend Developer"]);
+  });
+
+  test("builds a category feed URL", () => {
+    expect(
+      new WeWorkRemotelyAdapter().buildFeedUrl("https://weworkremotely.com", "remote-design-jobs")
+    ).toBe("https://weworkremotely.com/categories/remote-design-jobs.rss");
+  });
+});
+
+describe("RemoteOkAdapter", () => {
+  test("skips the legal-notice element and maps dates, salary and tags", () => {
+    const listings = new RemoteOkAdapter().parseApi(REMOTEOK_JSON);
+
+    expect(listings).toHaveLength(2);
+    expect(listings[0]).toMatchObject({
+      externalId: "remoteok:1138346",
+      company: "Tomra",
+      title: "Senior Frontend Engineer",
+      salaryText: "60000-90000 USD",
+      postedAt: "2026-11-29T04:40:42.000Z"
+    });
+  });
+
+  test("returns nothing instead of throwing on a non-JSON body", () => {
+    expect(new RemoteOkAdapter().parseApi("<html>blocked</html>")).toEqual([]);
+  });
+
+  test("filters client-side on title", async () => {
+    const fetchHtml = vi.fn().mockResolvedValue(REMOTEOK_JSON);
+    const config = {
+      enabled: true,
+      baseUrl: "https://remoteok.com",
+      maxListings: 10,
+      filters: { keywords: ["react"] } satisfies RemoteOkSearchFilters
+    };
+
+    const listings = await new RemoteOkAdapter().discoverListings(
+      config,
+      fetchHtml as unknown as (url: string) => Promise<string>
+    );
+
+    expect(listings.map((listing) => listing.title)).toEqual(["Senior Frontend Engineer"]);
+  });
+});
+
+describe("HimalayasAdapter", () => {
+  test("reads pubDate epochs, salary and location restrictions", () => {
+    const { listings } = new HimalayasAdapter().parseApi(HIMALAYAS_JSON);
+
+    expect(listings).toHaveLength(2);
+    expect(listings[0]).toMatchObject({
+      company: "Northwind",
+      title: "Fullstack Engineer (React/Node)",
+      location: "Poland, Germany",
+      salaryText: "180000-240000 EUR / yearly"
+    });
+    expect(listings[0]?.postedAt).toBe(new Date(1796044487 * 1000).toISOString());
+  });
+
+  test("stops paging when the cursor stops moving", async () => {
+    const fetchHtml = vi
+      .fn()
+      .mockResolvedValueOnce(HIMALAYAS_JSON)
+      .mockResolvedValueOnce(HIMALAYAS_JSON);
+    const config = {
+      enabled: true,
+      baseUrl: "https://himalayas.app",
+      maxListings: 10,
+      filters: { keywords: ["react"] } satisfies HimalayasSearchFilters
+    };
+
+    const listings = await new HimalayasAdapter().discoverListings(
+      config,
+      fetchHtml as unknown as (url: string) => Promise<string>
+    );
+
+    expect(listings).toHaveLength(1);
+    expect(fetchHtml).toHaveBeenCalledTimes(1);
+  });
+});

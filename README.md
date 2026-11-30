@@ -14,7 +14,7 @@ The pipeline discovers listings from supported job boards, extracts full offer d
 ## Stack
 
 - **Runtime:** Node.js + TypeScript
-- **Job Sources:** `justjoin.it`, `nofluffjobs`, `bulldogjob`, `pracuj.pl`, `thesmartjobs.com`
+- **Job Sources:** `justjoin.it`, `nofluffjobs`, `bulldogjob`, `pracuj.pl`, `thesmartjobs.com`, plus three remote feeds — `weworkremotely.com` (RSS), `remoteok.com` (JSON), `himalayas.app` (JSON, cursor-paginated)
 - **Full-Offer Extraction:** Jina Reader API (with automated local Cheerio HTML-to-text fallback)
 - **AI Matching:** DeepSeek V4 (`deepseek-v4-flash`) via the Vercel AI SDK
 - **Storage:** Containerized PostgreSQL managed with **Drizzle ORM**
@@ -142,6 +142,16 @@ Run all enabled profiles sequentially (`software` is enabled by default; `ai` ex
 ```bash
 npm run dev
 ```
+
+**Freshness window and cross-board dedupe.** Each source config takes `maxAgeDays`
+(default **14**): a listing whose board publishes a date is dropped when it is older
+than the window, which is what stops a newly enabled board from backfilling its whole
+archive into one run (and one email). Listings with no published date are kept.
+After discovery the pipeline also collapses the same vacancy found on several boards
+(`src/scrapers/fingerprint.ts`, company + normalised title), so a role advertised on
+four boards costs one Jina fetch and one DeepSeek score, not four. The remote feeds
+additionally filter on Europe eligibility (`src/scrapers/location.ts`); set
+`polandOnly: false` in a source's filters to switch that gate off.
 
 Target a specific profile and/or source adapter:
 ```bash

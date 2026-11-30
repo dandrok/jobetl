@@ -62,3 +62,20 @@ export function listingsPerKeyword(maxListings: number, keywordCount: number): n
 
   return Math.max(1, Math.ceil(maxListings / keywordCount));
 }
+
+/**
+ * True when at least one term appears in the haystack (case-insensitive).
+ *
+ * Feeds that expose no server-side search (Remote OK, Himalayas, Warp) are
+ * filtered locally with this. An empty term list matches everything, so a
+ * source with no keywords keeps its "take what the board gives us" behaviour.
+ */
+export function matchesAnyKeyword(haystack: string, terms: string[]): boolean {
+  const usable = terms.map((term) => term.trim()).filter(Boolean);
+  if (usable.length === 0) {
+    return true;
+  }
+
+  const target = haystack.toLowerCase();
+  return usable.some((term) => target.includes(term.toLowerCase()));
+}

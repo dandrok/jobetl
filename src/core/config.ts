@@ -62,6 +62,36 @@ const softwareSources: SourceConfigMap = {
       category: "it-03989325",
       sort: "freshness"
     }
+  },
+  // Remote feeds: RSS/JSON, no server-side keyword search, so the terms are
+  // matched client-side. maxAgeDays keeps a first run from backfilling the
+  // board's archive; maxListings caps what one source can add to the email.
+  weworkremotely: {
+    enabled: true,
+    baseUrl: "https://weworkremotely.com",
+    maxListings: 60,
+    maxAgeDays: 14,
+    filters: {
+      keywords: softwareKeywords
+    }
+  },
+  remoteok: {
+    enabled: true,
+    baseUrl: "https://remoteok.com",
+    maxListings: 60,
+    maxAgeDays: 14,
+    filters: {
+      keywords: softwareKeywords
+    }
+  },
+  himalayas: {
+    enabled: true,
+    baseUrl: "https://himalayas.app",
+    maxListings: 60,
+    maxAgeDays: 14,
+    filters: {
+      keywords: softwareKeywords
+    }
   }
 };
 
@@ -107,6 +137,33 @@ const aiSources: SourceConfigMap = {
     filters: {
       category: "it-03989325",
       sort: "freshness"
+    }
+  },
+  weworkremotely: {
+    enabled: true,
+    baseUrl: "https://weworkremotely.com",
+    maxListings: 60,
+    maxAgeDays: 14,
+    filters: {
+      keywords: aiKeywords
+    }
+  },
+  remoteok: {
+    enabled: true,
+    baseUrl: "https://remoteok.com",
+    maxListings: 60,
+    maxAgeDays: 14,
+    filters: {
+      keywords: aiKeywords
+    }
+  },
+  himalayas: {
+    enabled: true,
+    baseUrl: "https://himalayas.app",
+    maxListings: 60,
+    maxAgeDays: 14,
+    filters: {
+      keywords: aiKeywords
     }
   }
 };

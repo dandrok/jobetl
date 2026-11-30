@@ -25,7 +25,7 @@ export function selectSources(
   return sources.flatMap((sourceName) => {
     const sourceConfig = sourceMap[sourceName];
 
-    if (!sourceConfig.enabled) {
+    if (!sourceConfig?.enabled) {
       if (source) {
         throw new Error(`Source "${source}" is disabled in config`);
       }

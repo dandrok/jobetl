@@ -5,7 +5,10 @@ export const JOB_SOURCES = [
   "nofluffjobs",
   "bulldogjob",
   "pracujpl",
-  "thesmartjobs"
+  "thesmartjobs",
+  "weworkremotely",
+  "remoteok",
+  "himalayas"
 ] as const;
 
 export const JobSourceSchema = z.enum(JOB_SOURCES);
@@ -19,6 +22,14 @@ export const JobListingSchema = z.object({
   company: z.string().min(1, "company cannot be empty"),
   salaryText: z.string().min(1).optional(),
   location: z.string().min(1).optional(),
+  /** Skills/categories the board itself published, used for keyword matching. */
+  tags: z.array(z.string()).optional(),
+  /**
+   * When the board says the ad was published. Feeds that expose it (RSS
+   * `pubDate`, JSON `date`/`pubDate`) fill it so the pipeline can drop stale
+   * listings; boards that hide it leave it undefined and are kept.
+   */
+  postedAt: z.string().datetime().optional(),
   discoveredAt: z.string().datetime().optional()
 });
 
@@ -132,6 +143,35 @@ export interface TheSmartJobsSearchFilters {
   sort?: string;
 }
 
+export interface WeWorkRemotelySearchFilters {
+  /** Single-term search (legacy). Prefer `keywords`. */
+  keyword?: string;
+  /** Match terms tested against title + company + region, client-side. */
+  keywords?: string[];
+  /** RSS feed slugs, e.g. `remote-programming-jobs`. Defaults to two programming feeds. */
+  categories?: string[];
+  /** Drop ads restricted to regions that exclude Europe. Defaults to true. */
+  polandOnly?: boolean;
+}
+
+export interface RemoteOkSearchFilters {
+  /** Single-term search (legacy). Prefer `keywords`. */
+  keyword?: string;
+  /** Match terms tested against title + company + location, client-side. */
+  keywords?: string[];
+  /** Drop ads restricted to regions that exclude Europe. Defaults to true. */
+  polandOnly?: boolean;
+}
+
+export interface HimalayasSearchFilters {
+  /** Single-term search (legacy). Prefer `keywords`. */
+  keyword?: string;
+  /** Match terms tested against title + company + location, client-side. */
+  keywords?: string[];
+  /** Drop ads restricted to regions that exclude Europe. Defaults to true. */
+  polandOnly?: boolean;
+}
+
 export type SearchFilters = JustJoinItSearchFilters;
 
 export interface SourceConfig<TFilters = SearchFilters> {
@@ -139,6 +179,12 @@ export interface SourceConfig<TFilters = SearchFilters> {
   baseUrl: string;
   filters: TFilters;
   maxListings: number;
+  /**
+   * How many days back a run may reach for this source. Undated listings are
+   * always kept; sources without a window fall back to 14 days. This is what
+   * stops a newly enabled board from backfilling its archive into one email.
+   */
+  maxAgeDays?: number;
 }
 
 export interface SourceConfigMap {
@@ -147,6 +193,13 @@ export interface SourceConfigMap {
   bulldogjob: SourceConfig<BulldogjobSearchFilters>;
   pracujpl: SourceConfig<PracujPlSearchFilters>;
   thesmartjobs: SourceConfig<TheSmartJobsSearchFilters>;
+  /**
+   * Remote feeds are optional so an existing config (or test fixture) without
+   * them keeps working: `selectSources` skips a source that has no config entry.
+   */
+  weworkremotely?: SourceConfig<WeWorkRemotelySearchFilters>;
+  remoteok?: SourceConfig<RemoteOkSearchFilters>;
+  himalayas?: SourceConfig<HimalayasSearchFilters>;
 }
 
 export type SourceConfigFor<T extends JobSource> = SourceConfigMap[T];
