@@ -11,7 +11,18 @@ export const Telemetry = {
 
   recordScrapeZeroYield(source: string, url: string) {
     console.warn(
-      `[TELEMETRY][ZERO_YIELD][${source}] The page yielded 0 listings. DOM structure may have changed. URL: ${url}`
+      `[TELEMETRY][ZERO_YIELD][${source}] Feed returned 0 listings — payload empty, blocked, or the parser matched nothing. URL: ${url}`
+    );
+  },
+
+  /**
+   * Records were parsed but none survived this source's keyword/location
+   * filters. Distinct from a zero yield: nothing is broken, the ad simply did
+   * not apply to this profile.
+   */
+  recordScrapeFilteredOut(source: string, url: string, parsed: number) {
+    console.warn(
+      `[TELEMETRY][FILTERED_OUT][${source}] Parsed ${parsed} listings, none passed the keyword/location filters. URL: ${url}`
     );
   }
 };

@@ -74,6 +74,18 @@ function createAdapters(): SourceAdapterMap {
     thesmartjobs: {
       source: "thesmartjobs",
       discoverListings: async () => []
+    },
+    weworkremotely: {
+      source: "weworkremotely",
+      discoverListings: async () => []
+    },
+    remoteok: {
+      source: "remoteok",
+      discoverListings: async () => []
+    },
+    himalayas: {
+      source: "himalayas",
+      discoverListings: async () => []
     }
   };
 }

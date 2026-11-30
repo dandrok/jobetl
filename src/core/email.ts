@@ -153,8 +153,8 @@ function renderHealthSection(profiles: ProfileReport[]): string {
           const detail =
             p.status === "degraded"
               ? p.validationFailures > 0
-                ? `Yielded 0 listings (${p.validationFailures} validation failures) — DOM structure likely changed.`
-                : `Yielded 0 listings — DOM container selector likely changed or site returned no offers.`
+                ? `Yielded 0 listings (${p.validationFailures} validation failures) — records were rejected by the parser.`
+                : `Yielded 0 listings — nothing parsed, or every listing was filtered out (keywords / location gate).`
               : `Discovery failed: ${p.error ?? "unknown error"}`;
           return `
             <div style="font-size: 12px; color: #991b1b; background-color: #fef2f2; border-left: 3px solid #ef4444; padding: 6px 10px; margin-top: 6px; border-radius: 4px;">

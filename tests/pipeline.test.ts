@@ -280,6 +280,18 @@ function createAdapters(
     thesmartjobs: {
       source: "thesmartjobs",
       discoverListings: vi.fn(async () => listingsBySource.thesmartjobs ?? [])
+    },
+    weworkremotely: {
+      source: "weworkremotely",
+      discoverListings: vi.fn(async () => listingsBySource.weworkremotely ?? [])
+    },
+    remoteok: {
+      source: "remoteok",
+      discoverListings: vi.fn(async () => listingsBySource.remoteok ?? [])
+    },
+    himalayas: {
+      source: "himalayas",
+      discoverListings: vi.fn(async () => listingsBySource.himalayas ?? [])
     }
   };
 }

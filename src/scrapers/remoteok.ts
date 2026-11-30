@@ -96,15 +96,19 @@ export class RemoteOkAdapter implements SourceAdapter<"remoteok"> {
       headers: { Accept: "application/json" }
     });
 
-    const matches = this.parseApi(json).filter(
+    const parsed = this.parseApi(json);
+    const matches = parsed.filter(
       (listing) =>
         matchesAnyKeyword(searchHaystack(listing), terms) &&
         (config.filters.polandOnly === false || isEligibleFromPoland(listing.location))
     );
-
     const slice = matches.slice(0, config.maxListings);
     if (slice.length === 0) {
-      Telemetry.recordScrapeZeroYield(this.source, endpoint);
+      if (parsed.length > 0) {
+        Telemetry.recordScrapeFilteredOut(this.source, endpoint, parsed.length);
+      } else {
+        Telemetry.recordScrapeZeroYield(this.source, endpoint);
+      }
     }
 
     const scrapeTime = Date.now();
