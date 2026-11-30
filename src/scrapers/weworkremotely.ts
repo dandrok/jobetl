@@ -79,6 +79,7 @@ export class WeWorkRemotelyAdapter implements SourceAdapter<"weworkremotely"> {
     const feeds = config.filters.categories?.length ? config.filters.categories : DEFAULT_FEEDS;
     const perFeedLimit = listingsPerKeyword(config.maxListings, feeds.length);
     const offers = new Map<string, JobListing>();
+    let parsedCount = 0;
 
     for (const feed of feeds) {
       if (offers.size >= config.maxListings) {
@@ -88,6 +89,7 @@ export class WeWorkRemotelyAdapter implements SourceAdapter<"weworkremotely"> {
       const url = this.buildFeedUrl(config.baseUrl, feed);
       const xml = await fetchHtml(url);
       const feedListings = this.parseFeed(xml);
+      parsedCount += feedListings.length;
       let added = 0;
 
       for (const listing of feedListings) {
@@ -110,7 +112,11 @@ export class WeWorkRemotelyAdapter implements SourceAdapter<"weworkremotely"> {
 
     const allOffers = [...offers.values()];
     if (allOffers.length === 0) {
-      Telemetry.recordScrapeZeroYield(this.source, config.baseUrl);
+      if (parsedCount > 0) {
+        Telemetry.recordScrapeFilteredOut(this.source, config.baseUrl, parsedCount);
+      } else {
+        Telemetry.recordScrapeZeroYield(this.source, config.baseUrl);
+      }
     }
 
     const scrapeTime = Date.now();

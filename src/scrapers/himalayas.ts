@@ -110,6 +110,7 @@ export class HimalayasAdapter implements SourceAdapter<"himalayas"> {
   ): Promise<JobListing[]> {
     const terms = resolveSearchKeywords(config.filters);
     const offers = new Map<string, JobListing>();
+    let parsedCount = 0;
     let cursor: string | undefined;
 
     for (let page = 0; page < MAX_PAGES && offers.size < config.maxListings; page += 1) {
@@ -123,6 +124,7 @@ export class HimalayasAdapter implements SourceAdapter<"himalayas"> {
         headers: { Accept: "application/json" }
       });
       const { listings, nextCursor } = this.parseApi(json);
+      parsedCount += listings.length;
 
       for (const listing of listings) {
         if (offers.size >= config.maxListings) {
@@ -151,7 +153,11 @@ export class HimalayasAdapter implements SourceAdapter<"himalayas"> {
 
     const allOffers = [...offers.values()];
     if (allOffers.length === 0) {
-      Telemetry.recordScrapeZeroYield(this.source, config.baseUrl);
+      if (parsedCount > 0) {
+        Telemetry.recordScrapeFilteredOut(this.source, config.baseUrl, parsedCount);
+      } else {
+        Telemetry.recordScrapeZeroYield(this.source, config.baseUrl);
+      }
     }
 
     const scrapeTime = Date.now();

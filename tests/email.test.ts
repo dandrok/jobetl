@@ -212,7 +212,7 @@ describe("sendCombinedNewsletter", () => {
     );
     expect(capturedBody?.html).toContain("Scraper Degradation Warning");
     expect(capturedBody?.html).toContain("🟡 Degraded");
-    expect(capturedBody?.html).toContain("DOM structure likely changed");
+    expect(capturedBody?.html).toContain("records were rejected by the parser");
   });
 
   test("flags degraded sources in subject and footer when a source yields 0 listings without validation errors", async () => {
@@ -255,6 +255,6 @@ describe("sendCombinedNewsletter", () => {
       "⚠️ JobETL: Digest (0 matches, scraper degradation detected)"
     );
     expect(capturedBody?.html).toContain("🟡 Degraded");
-    expect(capturedBody?.html).toContain("DOM container selector likely changed");
+    expect(capturedBody?.html).toContain("filtered out (keywords / location gate)");
   });
 });

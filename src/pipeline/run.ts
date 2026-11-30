@@ -80,13 +80,59 @@ function createProgressSnapshot(): PipelineProgressSnapshot {
   };
 }
 
+/** Boards behind Cloudflare reject a bare `undici`/`node` UA and stall for ~30 s first. */
+const DEFAULT_FETCH_HEADERS: Record<string, string> = {
+  "User-Agent":
+    "Mozilla/5.0 (compatible; jobetl/1.0; +https://github.com/dandrok/jobetl) AppleWebKit/537.36 (KHTML, like Gecko)",
+  "Accept-Language": "en-US,en;q=0.9,pl;q=0.8"
+};
+const FETCH_TIMEOUT_MS = 20_000;
+const FETCH_ATTEMPTS = 2;
+
+/**
+ * Fetch a listing page or feed.
+ *
+ * Three things the plain `fetch` did not do, each of which cost a source in
+ * production: send a browser-ish User-Agent (Cloudflare-fronted boards answer
+ * `node` with a slow 503), bound the request with a timeout (one board sat for
+ * 30 s before failing), and retry once on 5xx/429. Other 4xx are not retried —
+ * a 404 will not change in 750 ms.
+ */
 export async function fetchText(url: string, init?: RequestInit): Promise<string> {
-  const response = await fetch(url, init);
-  if (!response.ok) {
-    throw new Error(`Request failed for ${url} with ${response.status}`);
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= FETCH_ATTEMPTS; attempt += 1) {
+    let status: number | undefined;
+
+    try {
+      const response = await fetch(url, {
+        ...init,
+        headers: { ...DEFAULT_FETCH_HEADERS, ...(init?.headers ?? {}) },
+        signal: init?.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS)
+      });
+
+      if (response.ok) {
+        return await response.text();
+      }
+
+      status = response.status;
+      lastError = new Error(`Request failed for ${url} with ${response.status}`);
+    } catch (error) {
+      lastError = error;
+    }
+
+    // A 4xx other than 429 will not improve on a second call: fail now rather
+    // than burn the retry budget.
+    if (status !== undefined && status < 500 && status !== 429) {
+      break;
+    }
+
+    if (attempt < FETCH_ATTEMPTS) {
+      await new Promise((resolve) => setTimeout(resolve, 750 * attempt));
+    }
   }
 
-  return response.text();
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
 interface DiscoveredSourceResult {
