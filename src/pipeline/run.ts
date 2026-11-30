@@ -90,16 +90,67 @@ const FETCH_TIMEOUT_MS = 20_000;
 const FETCH_ATTEMPTS = 2;
 
 /**
+ * Merge the caller's headers over the defaults.
+ *
+ * Built through `Headers` rather than object spread so a `Headers` instance or
+ * a `[key, value][]` array is accepted, and so an override is case-insensitive:
+ * a caller passing `{"user-agent": ...}` replaces the default rather than being
+ * appended to it as a second `User-Agent`.
+ */
+function mergeHeaders(callerHeaders?: HeadersInit): Headers {
+  const headers = new Headers(DEFAULT_FETCH_HEADERS);
+
+  if (callerHeaders) {
+    new Headers(callerHeaders).forEach((value, key) => {
+      headers.set(key, value);
+    });
+  }
+
+  return headers;
+}
+
+function abortError(): Error {
+  const error = new Error("The operation was aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+/** Sleep that a caller's abort can cut short. */
+async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw abortError();
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+
+    function onAbort(): void {
+      clearTimeout(timer);
+      reject(abortError());
+    }
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
  * Fetch a listing page or feed.
  *
  * Three things the plain `fetch` did not do, each of which cost a source in
  * production: send a browser-ish User-Agent (Cloudflare-fronted boards answer
  * `node` with a slow 503), bound the request with a timeout (one board sat for
- * 30 s before failing), and retry once on 5xx/429. Other 4xx are not retried —
- * a 404 will not change in 750 ms.
+ * 30 s before failing), and retry once on 5xx/429.
+ *
+ * The retry budget belongs to the wrapper, never to the caller: a caller's
+ * abort propagates immediately and is not retried, while the wrapper's own
+ * timeout is treated as transient and retried.
  */
 export async function fetchText(url: string, init?: RequestInit): Promise<string> {
   let lastError: unknown;
+  const callerSignal = init?.signal;
 
   for (let attempt = 1; attempt <= FETCH_ATTEMPTS; attempt += 1) {
     let status: number | undefined;
@@ -107,8 +158,8 @@ export async function fetchText(url: string, init?: RequestInit): Promise<string
     try {
       const response = await fetch(url, {
         ...init,
-        headers: { ...DEFAULT_FETCH_HEADERS, ...(init?.headers ?? {}) },
-        signal: init?.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS)
+        headers: mergeHeaders(init?.headers),
+        signal: callerSignal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS)
       });
 
       if (response.ok) {
@@ -118,6 +169,9 @@ export async function fetchText(url: string, init?: RequestInit): Promise<string
       status = response.status;
       lastError = new Error(`Request failed for ${url} with ${response.status}`);
     } catch (error) {
+      if (callerSignal?.aborted) {
+        throw error;
+      }
       lastError = error;
     }
 
@@ -128,7 +182,7 @@ export async function fetchText(url: string, init?: RequestInit): Promise<string
     }
 
     if (attempt < FETCH_ATTEMPTS) {
-      await new Promise((resolve) => setTimeout(resolve, 750 * attempt));
+      await sleep(750 * attempt, callerSignal);
     }
   }
 
