@@ -67,7 +67,7 @@ const softwareSources: SourceConfigMap = {
   // matched client-side. maxAgeDays keeps a first run from backfilling the
   // board's archive; maxListings caps what one source can add to the email.
   weworkremotely: {
-    enabled: true,
+    enabled: false,
     baseUrl: "https://weworkremotely.com",
     maxListings: 60,
     maxAgeDays: 14,
@@ -76,7 +76,7 @@ const softwareSources: SourceConfigMap = {
     }
   },
   remoteok: {
-    enabled: true,
+    enabled: false,
     baseUrl: "https://remoteok.com",
     maxListings: 60,
     maxAgeDays: 14,
@@ -85,7 +85,7 @@ const softwareSources: SourceConfigMap = {
     }
   },
   himalayas: {
-    enabled: true,
+    enabled: false,
     baseUrl: "https://himalayas.app",
     maxListings: 60,
     maxAgeDays: 14,
@@ -140,7 +140,7 @@ const aiSources: SourceConfigMap = {
     }
   },
   weworkremotely: {
-    enabled: true,
+    enabled: false,
     baseUrl: "https://weworkremotely.com",
     maxListings: 60,
     maxAgeDays: 14,
@@ -149,7 +149,7 @@ const aiSources: SourceConfigMap = {
     }
   },
   remoteok: {
-    enabled: true,
+    enabled: false,
     baseUrl: "https://remoteok.com",
     maxListings: 60,
     maxAgeDays: 14,
@@ -158,7 +158,7 @@ const aiSources: SourceConfigMap = {
     }
   },
   himalayas: {
-    enabled: true,
+    enabled: false,
     baseUrl: "https://himalayas.app",
     maxListings: 60,
     maxAgeDays: 14,
