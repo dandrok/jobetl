@@ -93,8 +93,31 @@ Optional:
 - `JINA_API_KEY`: Bearer token for Jina Reader. If omitted or exhausted, the pipeline falls back to Jina's keyless tier and then to the local Cheerio extractor.
 - `RESEND_API_KEY`, `SENDER_EMAIL`, `RECIPIENT_EMAIL`: When configured, dispatches a consolidated HTML digest across all enabled profiles. Features daily heartbeat delivery (even on 0 matches) with an embedded Scraper Health Monitor widget.
 - `NOTION_TOKEN`, `NOTION_DATABASE_ID`: Required only if using Notion bi-directional synchronization.
+- `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`: Optional LangSmith tracing for
+  scoring calls. Nothing is traced unless `LANGSMITH_TRACING=true` and a key is present.
 
 ---
+
+### LLM tracing (optional)
+
+`src/core/tracing.ts` registers the LangSmith telemetry integration with the AI SDK
+(`registerTelemetry` + `LangSmithTelemetry`) once per CLI invocation, so every
+`generateObject` scoring call lands in LangSmith as a trace — prompt, output, tokens and
+latency — without the matcher importing anything tracing-aware.
+
+```bash
+LANGSMITH_TRACING=true LANGSMITH_API_KEY=lsv2_... npm run dev -- --profile ai
+```
+
+Two things to keep in mind:
+
+- **Volume:** one trace per scored offer. The free tier is 5k traces/month, so leave
+  `LANGSMITH_TRACING` unset in `.github/workflows` and trace from a laptop run instead.
+- **Flush:** traces ship in batches. `cli.ts` awaits `flushTraces()` in a `finally`, because a
+  CLI that exits right after its last score drops the pending batch.
+
+A misconfigured setup fails soft: `LANGSMITH_TRACING=true` without a key logs a warning and
+runs untraced rather than failing a run that already paid for Jina fetches and DeepSeek scores.
 
 ## Quick Setup
 
