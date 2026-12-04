@@ -52,14 +52,7 @@ export interface MatchCandidate {
 }
 
 export type JobStatus =
-  | "discovered"
-  | "fetching"
-  | "fetched"
-  | "scoring"
-  | "scored"
-  | "matched"
-  | "rejected"
-  | "error";
+  "discovered" | "fetching" | "fetched" | "scoring" | "scored" | "matched" | "rejected" | "error";
 
 export type PipelineStage = "discovering" | "fetching" | "scoring" | "mixed" | "done";
 

@@ -59,25 +59,29 @@
     <div class="flex items-center gap-2 mb-1.5 md:mb-1 min-w-0 w-full">
       <span
         class="text-xs font-semibold px-2 py-0.5 rounded bg-black/5 dark:bg-white/10 text-(--text-secondary) tracking-wide border border-(--border-subtle) truncate"
-        >{job.source}</span
       >
+        {job.source}
+      </span>
       {#if job.isApplied}
         <span
           class="text-[0.65rem] font-bold px-1.5 py-0.5 rounded bg-(--accent) text-(--bg-base) tracking-wider uppercase shrink-0"
-          >Applied</span
         >
+          Applied
+        </span>
       {/if}
       {#if job.isNotInterested}
         <span
           class="text-[0.65rem] font-bold px-1.5 py-0.5 rounded bg-red-500/10 dark:bg-red-500/20 text-red-600 dark:text-red-400 tracking-wider uppercase shrink-0 border border-red-500/20"
-          >Not Interested</span
         >
+          Not Interested
+        </span>
       {/if}
       {#if isNew && !job.isApplied && !job.isNotInterested}
         <span
           class="text-[0.65rem] font-bold px-1.5 py-0.5 rounded bg-(--accent-light) text-(--accent) tracking-wider uppercase shrink-0"
-          >New</span
         >
+          New
+        </span>
       {/if}
     </div>
     <h3
@@ -104,12 +108,13 @@
           fill="none"
           stroke="currentColor"
           stroke-width="2"
-          ><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle
+        >
+          <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle
             cx="12"
             cy="10"
             r="3"
-          ></circle></svg
-        >
+          ></circle>
+        </svg>
         <span class="truncate">{job.location}</span>
       </div>
     {/if}
@@ -122,14 +127,15 @@
         fill="none"
         stroke="currentColor"
         stroke-width="2"
-        ><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line
+      >
+        <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line
           x1="16"
           y1="2"
           x2="16"
           y2="6"
         ></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"
-        ></line></svg
-      >
+        ></line>
+      </svg>
       <span class="truncate">{formattedDate}</span>
     </div>
     {#if job.isApplied && job.appliedAt}

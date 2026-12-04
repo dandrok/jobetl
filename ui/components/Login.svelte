@@ -98,8 +98,9 @@
         <label
           for="pwd"
           class="text-xs font-semibold uppercase tracking-wider text-(--text-tertiary)"
-          >Password</label
         >
+          Password
+        </label>
         <input
           id="pwd"
           type="password"

@@ -120,9 +120,9 @@
     transition:fly={{ x: -280, duration: 400, easing: cubicOut }}
   >
     <div class="p-6 flex justify-between items-center">
-      <span class="font-serif text-2xl font-medium text-(--text-primary) tracking-tight"
-        >JobETL</span
-      >
+      <span class="font-serif text-2xl font-medium text-(--text-primary) tracking-tight">
+        JobETL
+      </span>
       <div class="flex gap-1">
         <button
           onclick={onToggleTheme}
@@ -169,13 +169,14 @@
             fill="none"
             stroke="currentColor"
             stroke-width="2"
-            ><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line
+          >
+            <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line
               x1="9"
               y1="3"
               x2="9"
               y2="21"
-            ></line></svg
-          >
+            ></line>
+          </svg>
         </button>
       </div>
     </div>
@@ -242,8 +243,10 @@
             <div class="flex-1 flex flex-col gap-1">
               <label
                 for="min-score-input"
-                class="text-[0.7rem] text-(--text-tertiary) font-semibold">Min %</label
+                class="text-[0.7rem] text-(--text-tertiary) font-semibold"
               >
+                Min %
+              </label>
               <input
                 id="min-score-input"
                 type="number"
@@ -259,8 +262,10 @@
             <div class="flex-1 flex flex-col gap-1">
               <label
                 for="max-score-input"
-                class="text-[0.7rem] text-(--text-tertiary) font-semibold">Max %</label
+                class="text-[0.7rem] text-(--text-tertiary) font-semibold"
               >
+                Max %
+              </label>
               <input
                 id="max-score-input"
                 type="number"
