@@ -49,13 +49,14 @@
           fill="none"
           stroke="currentColor"
           stroke-width="2"
-          ><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line
+        >
+          <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line
             x1="9"
             y1="3"
             x2="9"
             y2="21"
-          ></line></svg
-        >
+          ></line>
+        </svg>
       </button>
       <div class="flex items-center gap-2.5 flex-wrap">
         <h1
@@ -101,9 +102,9 @@
         stroke="currentColor"
         stroke-width="2"
         aria-hidden="true"
-        ><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"
-        ></line></svg
       >
+        <circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+      </svg>
       <input
         type="search"
         aria-label="Search jobs"
@@ -131,8 +132,10 @@
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"><polyline points="6 9 12 15 18 9"></polyline></svg
+        stroke-width="2"
       >
+        <polyline points="6 9 12 15 18 9"></polyline>
+      </svg>
     </div>
   </div>
 </header>

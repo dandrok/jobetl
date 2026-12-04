@@ -34,20 +34,20 @@
     "check": "npm run format:check && npm run lint && npm run build && npm run test"
   },
   "dependencies": {
-    "@ai-sdk/deepseek": "^2.0.29",
-    "ai": "^6.0.158",
-    "argon2": "^0.44.0",
+    "@ai-sdk/deepseek": "^3.0.94",
+    "ai": "^7.1.0",
+    "argon2": "^0.45.2",
     "cheerio": "^1.2.0",
-    "dotenv": "^17.4.2",
+    "dotenv": "^18.0.10",
     "drizzle-orm": "^0.45.2",
-    "postgres": "^3.4.9",
+    "postgres": "^4.2.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@sveltejs/vite-plugin-svelte": "^7.1.2",
     "@tailwindcss/vite": "^4.3.1",
-    "@types/node": "^25.6.0",
+    "@types/node": "^26.6.11",
     "concurrently": "^10.0.3",
     "drizzle-kit": "^0.31.10",
     "eslint": "^10.5.0",
@@ -58,11 +58,11 @@
     "svelte": "^5.56.3",
     "svelte-check": "^4.6.0",
     "tailwindcss": "^4.3.1",
-    "tsup": "^8.5.1",
+    "tsup": "^9.0.0",
     "tsx": "^4.21.0",
     "typescript": "^6.0.2",
     "typescript-eslint": "^8.61.1",
     "vite": "^8.0.16",
-    "vitest": "^4.1.4"
+    "vitest": "^5.1.2"
   }
 }
