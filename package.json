@@ -47,7 +47,7 @@
     "@eslint/js": "^10.0.1",
     "@sveltejs/vite-plugin-svelte": "^7.1.2",
     "@tailwindcss/vite": "^4.3.1",
-    "@types/node": "^25.6.0",
+    "@types/node": "^26.6.11",
     "concurrently": "^10.0.3",
     "drizzle-kit": "^0.31.10",
     "eslint": "^10.5.0",
