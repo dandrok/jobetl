@@ -34,8 +34,8 @@
     "check": "npm run format:check && npm run lint && npm run build && npm run test"
   },
   "dependencies": {
-    "@ai-sdk/deepseek": "^2.0.29",
-    "ai": "^6.0.158",
+    "@ai-sdk/deepseek": "^3.0.94",
+    "ai": "^7.1.0",
     "argon2": "^0.44.0",
     "cheerio": "^1.2.0",
     "dotenv": "^18.0.10",
