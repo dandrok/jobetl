@@ -36,7 +36,7 @@
   "dependencies": {
     "@ai-sdk/deepseek": "^3.0.94",
     "ai": "^7.1.0",
-    "argon2": "^0.44.0",
+    "argon2": "^0.45.2",
     "cheerio": "^1.2.0",
     "dotenv": "^18.0.10",
     "drizzle-orm": "^0.45.2",
