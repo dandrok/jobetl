@@ -1,0 +1,165 @@
+# Local Langfuse for scoring traces. Development only — the credentials below
+# are defaults, so never reuse this file (or its volumes) outside your laptop.
+#
+#   npm run langfuse:start   # compose -f docker-compose.langfuse.yml up -d
+#   npm run langfuse:stop    # compose -f docker-compose.langfuse.yml down
+#
+# UI: http://localhost:3100 — the org, project, login user and API keys are
+# provisioned on first boot through LANGFUSE_INIT_*, so the keys match
+# .env.example and the pipeline can trace immediately. First boot takes a minute
+# or two while ClickHouse migrates. Traces sent before that are lost, so wait
+# for the UI before scraping.
+#
+# Langfuse needs Postgres (metadata), ClickHouse (traces), Redis (queue) and an
+# S3-compatible store (event blobs); this stack keeps all four private, and only
+# the web UI and MinIO are reachable from the host.
+services:
+  langfuse-web:
+    image: docker.langfuse.com/langfuse/langfuse:4
+    restart: unless-stopped
+    depends_on: &langfuse-dependencies
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3100:3000"
+    environment:
+      <<: &langfuse-env
+        NEXTAUTH_URL: http://localhost:3100
+        NEXTAUTH_SECRET: jobetl-langfuse-nextauth
+        SALT: jobetl-langfuse-salt
+        ENCRYPTION_KEY: >-
+          0000000000000000000000000000000000000000000000000000000000000000
+        DATABASE_URL: postgresql://postgres:postgres@postgres:5432/postgres
+        TELEMETRY_ENABLED: "false"
+        CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+        CLICKHOUSE_URL: http://clickhouse:8123
+        CLICKHOUSE_USER: clickhouse
+        CLICKHOUSE_PASSWORD: clickhouse
+        CLICKHOUSE_CLUSTER_ENABLED: "false"
+        REDIS_HOST: redis
+        REDIS_PORT: "6379"
+        REDIS_AUTH: jobetl-langfuse-redis
+        LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+        LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+        LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+        LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: jobetl-langfuse-minio
+        LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+        LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+        LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+        LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+        LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+        LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minio
+        LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: jobetl-langfuse-minio
+        LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://localhost:9090
+        LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT: http://minio:9000
+        LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+        LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+      # Provisioned once, on an empty database. Keep in sync with .env.example.
+      LANGFUSE_INIT_ORG_ID: jobetl
+      LANGFUSE_INIT_ORG_NAME: JobETL
+      LANGFUSE_INIT_PROJECT_ID: jobetl
+      LANGFUSE_INIT_PROJECT_NAME: JobETL
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: pk-lf-jobetl-local
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: sk-lf-jobetl-local
+      LANGFUSE_INIT_USER_EMAIL: admin@jobetl.local
+      LANGFUSE_INIT_USER_NAME: admin
+      LANGFUSE_INIT_USER_PASSWORD: jobetl-langfuse
+
+  langfuse-worker:
+    image: docker.langfuse.com/langfuse/langfuse-worker:4
+    restart: unless-stopped
+    depends_on: *langfuse-dependencies
+    environment: *langfuse-env
+
+  postgres:
+    image: docker.io/postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+      TZ: UTC
+      PGTZ: UTC
+    volumes:
+      - jobetl_langfuse_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  clickhouse:
+    image: docker.io/clickhouse/clickhouse-server:26.3.62.3
+    restart: unless-stopped
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+    volumes:
+      - jobetl_langfuse_clickhouse_data:/var/lib/clickhouse
+      - jobetl_langfuse_clickhouse_logs:/var/log/clickhouse-server
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - --no-verbose
+        - --tries=1
+        - --spider
+        - http://localhost:8123/ping
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 1s
+
+  redis:
+    image: docker.io/redis:7
+    restart: unless-stopped
+    command: --requirepass jobetl-langfuse-redis --maxmemory-policy noeviction
+    volumes:
+      - jobetl_langfuse_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 10s
+      retries: 10
+
+  minio:
+    image: cgr.dev/chainguard/minio
+    restart: unless-stopped
+    entrypoint: sh
+    # Create the 'langfuse' bucket before the server starts accepting writes.
+    command: >-
+      -c 'mkdir -p /data/langfuse && minio server
+      --address ":9000" --console-address ":9001" /data'
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: jobetl-langfuse-minio
+    ports:
+      - "127.0.0.1:9090:9000"
+    volumes:
+      - jobetl_langfuse_minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 1s
+      timeout: 5s
+      retries: 5
+      start_period: 1s
+
+volumes:
+  jobetl_langfuse_postgres_data:
+    name: jobetl_langfuse_postgres_data
+  jobetl_langfuse_clickhouse_data:
+    name: jobetl_langfuse_clickhouse_data
+  jobetl_langfuse_clickhouse_logs:
+    name: jobetl_langfuse_clickhouse_logs
+  jobetl_langfuse_redis_data:
+    name: jobetl_langfuse_redis_data
+  jobetl_langfuse_minio_data:
+    name: jobetl_langfuse_minio_data
