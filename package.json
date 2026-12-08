@@ -6,7 +6,7 @@
   "author": "dandrok",
   "type": "module",
   "engines": {
-    "node": ">=18.2"
+    "node": ">=22"
   },
   "main": "dist/cli.js",
   "scripts": {
@@ -24,6 +24,8 @@
     "test:watch": "vitest",
     "db:start": "docker compose up -d",
     "db:stop": "docker compose down",
+    "langfuse:start": "docker compose -f docker-compose.langfuse.yml up -d",
+    "langfuse:stop": "docker compose -f docker-compose.langfuse.yml down",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "api": "tsx src/cli.ts serve",
@@ -35,12 +37,15 @@
   },
   "dependencies": {
     "@ai-sdk/deepseek": "^3.0.94",
+    "@langfuse/otel": "^6.2.0",
+    "@langfuse/vercel-ai-sdk": "^6.2.0",
+    "@opentelemetry/api": "1.9.0",
+    "@opentelemetry/sdk-node": "^0.223.2",
     "ai": "^7.1.0",
     "argon2": "^0.45.2",
     "cheerio": "^1.2.0",
     "dotenv": "^18.0.10",
     "drizzle-orm": "^0.45.2",
-    "langsmith": "^0.14.4",
     "postgres": "^4.2.0",
     "zod": "^4.4.3"
   },
