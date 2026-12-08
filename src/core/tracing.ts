@@ -92,8 +92,10 @@ export async function startTracing(env: TracingEnv = process.env): Promise<void>
     ]);
 
     const processor = new LangfuseSpanProcessor({
-      publicKey: env.LANGFUSE_PUBLIC_KEY,
-      secretKey: env.LANGFUSE_SECRET_KEY,
+      // Trimmed here as well: planTracing validated the trimmed values, and a padded
+      // .env entry would otherwise 401 every export while still printing "enabled".
+      publicKey: read(env.LANGFUSE_PUBLIC_KEY),
+      secretKey: read(env.LANGFUSE_SECRET_KEY),
       baseUrl: plan.baseUrl
     });
     const sdk = new NodeSDK({ spanProcessors: [processor] });
