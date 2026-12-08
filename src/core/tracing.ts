@@ -16,6 +16,8 @@ export interface TracingEnv {
   LANGFUSE_PUBLIC_KEY?: string;
   LANGFUSE_SECRET_KEY?: string;
   LANGFUSE_BASE_URL?: string;
+  /** Left to OTel itself when set; see the diagnostic logger note in startTracing. */
+  OTEL_LOG_LEVEL?: string;
 }
 
 export interface TracingPlan {
@@ -83,13 +85,23 @@ export async function startTracing(env: TracingEnv = process.env): Promise<void>
       { LangfuseSpanProcessor },
       { LangfuseVercelAiSdkIntegration },
       { NodeSDK },
-      { registerTelemetry }
+      { registerTelemetry },
+      { diag, DiagConsoleLogger, DiagLogLevel }
     ] = await Promise.all([
       import("@langfuse/otel"),
       import("@langfuse/vercel-ai-sdk"),
       import("@opentelemetry/sdk-node"),
-      import("ai")
+      import("ai"),
+      import("@opentelemetry/api")
     ]);
+
+    // Export failures (401s, collector down) happen in the background after the spans
+    // were dropped, and OTel's diagnostic logger is a silent no-op unless someone sets
+    // it. NodeSDK only does that when OTEL_LOG_LEVEL is set, so default the unset case
+    // to errors: spans stay non-fatal, but a broken collector is no longer invisible.
+    if (read(env.OTEL_LOG_LEVEL) === "") {
+      diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.ERROR);
+    }
 
     const processor = new LangfuseSpanProcessor({
       // Trimmed here as well: planTracing validated the trimmed values, and a padded
