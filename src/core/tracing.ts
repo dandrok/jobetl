@@ -78,19 +78,19 @@ export async function startTracing(env: TracingEnv = process.env): Promise<void>
     return;
   }
 
-  const [
-    { LangfuseSpanProcessor },
-    { LangfuseVercelAiSdkIntegration },
-    { NodeSDK },
-    { registerTelemetry }
-  ] = await Promise.all([
-    import("@langfuse/otel"),
-    import("@langfuse/vercel-ai-sdk"),
-    import("@opentelemetry/sdk-node"),
-    import("ai")
-  ]);
-
   try {
+    const [
+      { LangfuseSpanProcessor },
+      { LangfuseVercelAiSdkIntegration },
+      { NodeSDK },
+      { registerTelemetry }
+    ] = await Promise.all([
+      import("@langfuse/otel"),
+      import("@langfuse/vercel-ai-sdk"),
+      import("@opentelemetry/sdk-node"),
+      import("ai")
+    ]);
+
     const processor = new LangfuseSpanProcessor({
       publicKey: env.LANGFUSE_PUBLIC_KEY,
       secretKey: env.LANGFUSE_SECRET_KEY,
