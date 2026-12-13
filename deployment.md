@@ -252,15 +252,38 @@ git remote -v      # origin must be the mirror, not github.com
 If you would rather not run a mirror, the alternative is a public IPv4 on the
 VM ($3.65/month, step 3 without `--no-address`) — see the limitations table.
 
+**Stage the secrets from AWS first.** The three `scp` commands at the start of
+step 6 pull `jobetl-*.dump`, `cv.md`, `cv-ai.md` and `.env` down to your laptop;
+run those before continuing, so you have `env.from-aws` to copy values from.
+
 Then `.env` (never committed — it holds `DASHBOARD_PASSWORD_HASH` and API keys):
 
 ```bash
 cp .env.example .env
-npm ci
+npm ci --no-audit --no-fund
 
 # Argon2id digest for the dashboard login. Single quotes are required in .env:
 # the digest contains '$'. Paste the printed line into .env.
 npm run hash:password
+```
+
+**Fill in `.env` before `docker compose up`, not after.** The Postgres volume
+bakes `POSTGRES_PASSWORD` on first initialisation; changing it later leaves the
+container expecting the old password and every connection fails. Required:
+
+- `POSTGRES_PASSWORD` — a real password, and the same one inside `DATABASE_URL`
+- `DEEPSEEK_API_KEY`, `DASHBOARD_PASSWORD_HASH` — the app will start without
+  them and simply never scrape, score or email
+- `JINA_API_KEY`, `RESEND_API_KEY`/`SENDER_EMAIL`/`RECIPIENT_EMAIL`, and
+  `NOTION_TOKEN`/`NOTION_DATABASE_ID` if you use those features
+
+The AWS `.env` also contains a `DATABASE_URL` pointing at the old host — keep
+the host `127.0.0.1:5432` and change only the credentials.
+
+```bash
+# verify the important ones are set before starting anything
+grep -E '^(DATABASE_URL|POSTGRES_PASSWORD|DEEPSEEK_API_KEY|DASHBOARD_PASSWORD_HASH)=' .env \
+  | sed 's/=.*/=<set>/'
 
 docker compose up -d          # postgres on 127.0.0.1:5432 only
 npm run db:migrate
@@ -334,8 +357,14 @@ scp jobetl-*.dump cv.md cv-ai.md 'ubuntu@[<gcp-ipv6>]:~/'
 
 # --- on the GCP box ---
 mv ~/cv.md ~/cv-ai.md ~/jobetl/
+
+# Resolve the dump to one path first: a glob as a stdin redirect target is an
+# "ambiguous redirect" the moment two dumps are present.
+dump="$(ls -1t ~/jobetl-*.dump | head -1)"
+echo "restoring $dump"
+
 docker exec -i jobetl-postgres pg_restore -U jobetl_user -d jobetl \
-  --clean --if-exists --no-owner < ~/jobetl-*.dump
+  --clean --if-exists --no-owner < "$dump"
 docker exec jobetl-postgres psql -U jobetl_user -d jobetl \
   -c 'select count(*) as jobs from jobs;'   # must match the source count
 ```

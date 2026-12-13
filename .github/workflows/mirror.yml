@@ -36,6 +36,9 @@ jobs:
           # workflow_dispatch lets an operator pick a branch. Without pinning the
           # ref, that branch would be force-pushed to mirror/master and deployed.
           ref: master
+          # Do not leave GITHUB_TOKEN in .git/config: the push below must use the
+          # mirror deploy key, not a credential for github.com.
+          persist-credentials: false
 
       - name: Push master to the mirror
         env:

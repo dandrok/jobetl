@@ -145,7 +145,11 @@ log "reloading pm2"
 # startOrReload is the idempotent form: it starts an app that is not running and
 # reloads one that is. Its exit status only covers the spawn, though, so a crash
 # on startup is checked separately below.
-npx pm2 startOrReload ecosystem.config.cjs --env production
+#
+# 9>&- is load-bearing: `pm2` starts a long-lived daemon, which inherits open
+# descriptors. Without closing the lock fd here, the daemon holds the deploy lock
+# forever and every later deploy *and* every scrape blocks on flock and skips.
+npx pm2 startOrReload ecosystem.config.cjs --env production 9>&-
 
 # Readiness gate. Without it a process that dies on startup (EADDRINUSE, a bad
 # import, missing env) would still be recorded as a good deploy and never
@@ -173,7 +177,7 @@ fi
 
 # Only now is the revision "good": the new bundle answered on its port and the
 # PM2 process list is saved, so a reboot restores this version.
-npx pm2 save --force >/dev/null 2>&1 || true
+npx pm2 save --force >/dev/null 2>&1 9>&- || true
 printf '%s\n' "$REMOTE_REV" > "$STATE_FILE"
 
 log "deployed $(git rev-parse --short HEAD): $(git log -1 --pretty=%s)"
