@@ -145,20 +145,30 @@ jobs:
           const fs = require("node:fs");
           const hosts = ["justjoin.it", "nofluffjobs.com", "bulldogjob.com", "it.pracuj.pl", "thesmartjobs.com"];
 
+          // A DoH answer can fail (SERVFAIL / NXDOMAIN) and return no Answer at
+          // all. That is not the same as "no AAAA record", so carry the status.
           async function query(host, type) {
             const url = `https://cloudflare-dns.com/dns-query?name=${host}&type=${type}`;
             const res = await fetch(url, { headers: { accept: "application/dns-json" } });
+            if (!res.ok) return { ok: false, reason: `HTTP ${res.status}`, types: [] };
             const body = await res.json();
-            return (body.Answer || []).map((r) => r.type);
+            return {
+              ok: body.Status === 0,
+              reason: `DNS status ${body.Status}`,
+              types: (body.Answer || []).map((r) => r.type)
+            };
           }
 
           (async () => {
             const rows = [];
             for (const host of hosts) {
-              const [aTypes, aaaaTypes] = await Promise.all([query(host, "A"), query(host, "AAAA")]);
-              const hasA = aTypes.includes(1) || aTypes.includes(5);
-              const hasAAAA = aaaaTypes.includes(28);
-              rows.push(`| \`${host}\` | ${hasA ? "yes" : "no"} | ${hasAAAA ? "yes" : "**no**"} |`);
+              const [a, aaaa] = await Promise.all([query(host, "A"), query(host, "AAAA")]);
+              const aCell = a.ok ? (a.types.includes(1) || a.types.includes(5) ? "yes" : "no") : "**query failed**";
+              const aaaaCell = aaaa.ok ? (aaaa.types.includes(28) ? "yes" : "**no**") : "**query failed**";
+              rows.push(`| \`${host}\` | ${aCell} | ${aaaaCell} |`);
+              if (!a.ok || !aaaa.ok) {
+                console.log(`::warning::DNS query failed for ${host}: ${a.reason} / ${aaaa.reason}`);
+              }
             }
 
             fs.appendFileSync(
@@ -234,12 +244,21 @@ jobs:
             (profileName === "software" ? baseline[source] : undefined);
 
           const drops = [];
+          const matchedBaselineKeys = new Set();
+          let compared = 0;
+          let rowCount = 0;
+
           for (const [profileName, sources] of Object.entries(counts)) {
             for (const [source, data] of Object.entries(sources)) {
+              rowCount += 1;
               const row = [`${profileName}`, `\`${source}\``, data.status, String(data.listings)];
               if (hasBaseline) {
+                const scopedKey = `${profileName}.${source}`;
+                const flatKey = profileName === "software" ? source : undefined;
                 const eu = Number(lookupBaseline(profileName, source));
                 if (Number.isFinite(eu)) {
+                  compared += 1;
+                  matchedBaselineKeys.add(scopedKey in baseline ? scopedKey : flatKey);
                   const delta = data.listings - eu;
                   const pct = eu === 0 ? "n/a" : `${Math.round((delta / eu) * 100)}%`;
                   row.push(String(eu), `${delta >= 0 ? "+" : ""}${delta} (${pct})`);
@@ -252,16 +271,35 @@ jobs:
             }
           }
 
+          const unmatchedKeys = Object.keys(baseline).filter((k) => !matchedBaselineKeys.has(k));
+
           out.push("");
           if (drops.length > 0) {
             out.push(`**Fewer listings than the EU baseline:** ${drops.join(", ")}`);
-          } else if (hasBaseline) {
-            out.push("**No source returned fewer listings than the EU baseline.**");
-          } else {
+            if (unmatchedKeys.length > 0) {
+              out.push(
+                `Baseline keys that matched no parsed source: ${unmatchedKeys.join(", ")}` +
+                  " (keys are `<profile>.<source>`, e.g. `software.pracujpl`)."
+              );
+            }
+          } else if (!hasBaseline) {
             out.push(
               "No `eu_baseline` supplied. Re-run with the per-source counts from" +
                 " `~/jobetl/logs/crawler.log` to get a delta table."
             );
+          } else if (compared === 0) {
+            out.push(
+              "**Inconclusive:** none of the supplied baseline keys matched a parsed" +
+                " source, so nothing was compared. Keys are `<profile>.<source>`" +
+                " (e.g. `software.pracujpl`)."
+            );
+          } else if (compared < rowCount) {
+            out.push(
+              `**No decrease among the ${compared} of ${rowCount} rows that had a` +
+                " baseline.** Unmatched rows show `-`; treat this as partial evidence."
+            );
+          } else {
+            out.push("**No source returned fewer listings than the EU baseline.**");
           }
           out.push("", "### Raw check-sources output", "", "```", raw.trim(), "```");
 
