@@ -97,6 +97,10 @@ jobs:
       - name: Raw HTTP probe (before adapters)
         run: |
           set -uo pipefail
+          # Default locally so a missing env var cannot silently turn every row
+          # into 000 via an unbound-variable abort inside the subshell.
+          UA="${PROBE_UA:-Mozilla/5.0 (compatible; jobetl/1.0)}"
+
           {
             echo ""
             echo "## Raw HTTP probe"
@@ -111,16 +115,22 @@ jobs:
             https://bulldogjob.com/ \
             https://it.pracuj.pl/ \
             https://thesmartjobs.com/ ; do
+            # No `|| echo` fallback: curl's -w output is written even on a failed
+            # transfer, so appending a second record would shift every column.
+            # A failure lands as http_code 000, which is what we want to show.
             out="$(curl -sS --max-time 30 -o /dev/null \
-              -A "$PROBE_UA" \
+              -A "$UA" \
               -H 'Accept-Language: en-US,en;q=0.9,pl;q=0.8' \
               -w '%{http_code}|%{size_download}|%{time_total}|%{redirect_url}' \
-              "$url" 2>/dev/null || echo '000|0|0|')"
+              "$url" 2>/dev/null)" || true
+            # A DNS failure aborts before the transfer starts, so -w writes
+            # nothing at all. Fill only the empty case; never append.
+            [ -n "$out" ] || out='000|0|0|'
             code="$(printf '%s' "$out" | cut -d'|' -f1)"
             bytes="$(printf '%s' "$out" | cut -d'|' -f2)"
             secs="$(printf '%s' "$out" | cut -d'|' -f3)"
             redirect="$(printf '%s' "$out" | cut -d'|' -f4)"
-            hdrs="$(curl -sSI --max-time 30 -A "$PROBE_UA" "$url" 2>/dev/null \
+            hdrs="$(curl -sSI --max-time 30 -A "$UA" "$url" 2>/dev/null \
               | tr -d '\r' \
               | awk 'BEGIN{IGNORECASE=1} /^server:|^cf-mitigated:|^location:/{printf "%s ", $0}' \
               | cut -c1-80 || true)"
@@ -224,7 +234,14 @@ jobs:
           let baseline = {};
           if (process.env.EU_BASELINE && process.env.EU_BASELINE.trim()) {
             try {
-              baseline = JSON.parse(process.env.EU_BASELINE);
+              const parsed = JSON.parse(process.env.EU_BASELINE);
+              // `null`, arrays and scalars all parse successfully; only a plain
+              // object is a usable key→count map, and Object.keys(null) throws.
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                baseline = parsed;
+              } else {
+                console.log("::warning::eu_baseline must be a JSON object, ignoring it");
+              }
             } catch (err) {
               console.log(`::warning::eu_baseline is not valid JSON, skipping diff: ${err.message}`);
             }
