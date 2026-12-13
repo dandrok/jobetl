@@ -1,0 +1,256 @@
+name: Geo & Network Probe
+
+# One-off diagnostic, manual dispatch only. Answers three questions before a
+# host migration:
+#
+#   1. Which boards change behaviour when discovery runs from a US egress
+#      instead of the current EU box (geo-filters, WAF challenges, redirects).
+#   2. Whether this runner has any IPv6 at all (it decides whether an
+#      IPv6-only host can still receive SSH deploys).
+#   3. Which sources are IPv4-only, from a resolver both sides can query.
+#
+# Read-only by design: no secrets, no connectable DATABASE_URL, no Jina calls,
+# no DeepSeek calls, no writes. Discovery only — which is the correct signal,
+# because detail extraction is proxied through r.jina.ai and therefore leaves
+# from Jina's network, not the runner's.
+on:
+  workflow_dispatch:
+    inputs:
+      eu_baseline:
+        description: 'Optional EU baseline JSON, e.g. {"software.justjoinit":120,"software.nofluffjobs":80}'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: geo-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      # config.ts throws at import time when DATABASE_URL is missing.
+      # check-sources never opens a connection, so this only has to parse.
+      DATABASE_URL: postgres://probe:probe@127.0.0.1:5432/probe
+      # Mirrors DEFAULT_FETCH_HEADERS in src/pipeline/run.ts so the raw probes
+      # are comparable with what the adapters actually send.
+      PROBE_UA: 'Mozilla/5.0 (compatible; jobetl/1.0; +https://github.com/dandrok/jobetl) AppleWebKit/537.36 (KHTML, like Gecko)'
+
+    steps:
+      - name: Egress identity and IPv6 reachability
+        run: |
+          set -uo pipefail
+          ipv4_json="$(curl -4 -fsS --max-time 10 https://ipinfo.io/json || echo '{}')"
+          ipv6_json="$(curl -6 -fsS --max-time 10 https://ipinfo.io/json || echo '')"
+
+          pick() { printf '%s' "$1" | sed -n "s/.*\"$2\": *\"\\([^\"]*\\)\".*/\\1/p"; }
+
+          ipv4_ip="$(pick "$ipv4_json" ip)"
+          ipv4_city="$(pick "$ipv4_json" city)"
+          ipv4_country="$(pick "$ipv4_json" country)"
+          ipv6_ip="$(pick "$ipv6_json" ip)"
+
+          {
+            echo "## Egress identity"
+            echo
+            echo "| Family | Endpoint | Location |"
+            echo "|---|---|---|"
+            echo "| IPv4 | \`${ipv4_ip:-unreachable}\` | ${ipv4_city:-?}, ${ipv4_country:-?} |"
+            if [ -n "$ipv6_ip" ]; then
+              echo "| IPv6 | \`$ipv6_ip\` | reachable |"
+            else
+              echo "| IPv6 | **unreachable** | runner has no IPv6 egress |"
+            fi
+            echo
+            echo "> If the IPv6 row is unreachable, this runner cannot SSH to an"
+            echo "> IPv6-only host (actions/runner-images#668): an IPv6-only box needs"
+            echo "> a tunnel or a pull-based deploy instead of the current push-deploy."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Raw HTTP probe (before adapters)
+        run: |
+          set -uo pipefail
+          {
+            echo ""
+            echo "## Raw HTTP probe"
+            echo ""
+            echo "| URL | code | bytes | secs | redirect | headers |"
+            echo "|---|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for url in \
+            https://justjoin.it/ \
+            https://nofluffjobs.com/ \
+            https://bulldogjob.com/ \
+            https://it.pracuj.pl/ \
+            https://thesmartjobs.com/ ; do
+            out="$(curl -sS --max-time 30 -o /dev/null \
+              -A "$PROBE_UA" \
+              -H 'Accept-Language: en-US,en;q=0.9,pl;q=0.8' \
+              -w '%{http_code}|%{size_download}|%{time_total}|%{redirect_url}' \
+              "$url" 2>/dev/null || echo '000|0|0|')"
+            code="$(printf '%s' "$out" | cut -d'|' -f1)"
+            bytes="$(printf '%s' "$out" | cut -d'|' -f2)"
+            secs="$(printf '%s' "$out" | cut -d'|' -f3)"
+            redirect="$(printf '%s' "$out" | cut -d'|' -f4)"
+            hdrs="$(curl -sSI --max-time 30 -A "$PROBE_UA" "$url" 2>/dev/null \
+              | tr -d '\r' \
+              | awk 'BEGIN{IGNORECASE=1} /^server:|^cf-mitigated:|^location:/{printf "%s ", $0}' \
+              | cut -c1-80 || true)"
+            echo "| \`$url\` | $code | $bytes | $secs | ${redirect:--} | ${hdrs:--} |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: DNS view of each source (AAAA presence)
+        run: |
+          node - <<'NODE'
+          const fs = require("node:fs");
+          const hosts = ["justjoin.it", "nofluffjobs.com", "bulldogjob.com", "it.pracuj.pl", "thesmartjobs.com"];
+
+          async function query(host, type) {
+            const url = `https://cloudflare-dns.com/dns-query?name=${host}&type=${type}`;
+            const res = await fetch(url, { headers: { accept: "application/dns-json" } });
+            const body = await res.json();
+            return (body.Answer || []).map((r) => r.type);
+          }
+
+          const rows = [];
+          for (const host of hosts) {
+            const [aTypes, aaaaTypes] = await Promise.all([query(host, "A"), query(host, "AAAA")]);
+            const hasA = aTypes.includes(1) || aTypes.includes(5);
+            const hasAAAA = aaaaTypes.includes(28);
+            rows.push(`| \`${host}\` | ${hasA ? "yes" : "no"} | ${hasAAAA ? "yes" : "**no**"} |`);
+          }
+
+          fs.appendFileSync(
+            process.env.GITHUB_STEP_SUMMARY,
+            ["", "## DNS view (Cloudflare DoH)", "", "| Host | A | AAAA |", "|---|---|---|", ...rows, ""].join("\n") + "\n"
+          );
+          console.log(rows.join("\n"));
+          NODE
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run check-sources from this runner's IP
+        run: |
+          set +e
+          npm run check:sources 2>&1 | tee /tmp/check-sources.txt
+          echo "CHECK_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+
+      - name: Per-source counts and EU delta
+        env:
+          EU_BASELINE: ${{ inputs.eu_baseline }}
+        run: |
+          node - <<'NODE'
+          const fs = require("node:fs");
+
+          const raw = fs.readFileSync("/tmp/check-sources.txt", "utf8");
+          const counts = {};
+          let profile = "unknown";
+
+          for (const line of raw.split("\n")) {
+            const profileMatch = line.match(/Profile:\s*(\S+)/);
+            if (profileMatch) {
+              profile = profileMatch[1].trim();
+              counts[profile] = counts[profile] ?? {};
+              continue;
+            }
+            if (!line.includes("│")) continue;
+            const cols = line.split("│").map((c) => c.trim());
+            if (cols.length < 4) continue;
+            const source = cols[0];
+            if (!/^[a-z][a-z0-9]*$/.test(source)) continue;
+            counts[profile] = counts[profile] ?? {};
+            counts[profile][source] = { status: cols[1], listings: Number(cols[2]) || 0 };
+          }
+
+          let baseline = {};
+          if (process.env.EU_BASELINE && process.env.EU_BASELINE.trim()) {
+            try {
+              baseline = JSON.parse(process.env.EU_BASELINE);
+            } catch (err) {
+              console.log(`::warning::eu_baseline is not valid JSON, skipping diff: ${err.message}`);
+            }
+          }
+          const hasBaseline = Object.keys(baseline).length > 0;
+
+          const out = ["", "## Discovery counts (US runner)", ""];
+          const header = ["Profile", "Source", "Status", "US", ...(hasBaseline ? ["EU", "delta"] : [])];
+          out.push(`| ${header.join(" | ")} |`);
+          out.push(`|${header.map(() => "---").join("|")}|`);
+
+          // Baselines are keyed "<profile>.<source>" so the ai profile's counts
+          // are never diffed against the software profile's totals. A bare
+          // "<source>" key is read as the software profile.
+          const lookupBaseline = (profileName, source) =>
+            baseline[`${profileName}.${source}`] ??
+            (profileName === "software" ? baseline[source] : undefined);
+
+          const drops = [];
+          for (const [profileName, sources] of Object.entries(counts)) {
+            for (const [source, data] of Object.entries(sources)) {
+              const row = [`${profileName}`, `\`${source}\``, data.status, String(data.listings)];
+              if (hasBaseline) {
+                const eu = Number(lookupBaseline(profileName, source));
+                if (Number.isFinite(eu)) {
+                  const delta = data.listings - eu;
+                  const pct = eu === 0 ? "n/a" : `${Math.round((delta / eu) * 100)}%`;
+                  row.push(String(eu), `${delta >= 0 ? "+" : ""}${delta} (${pct})`);
+                  if (delta < 0) drops.push(`${profileName}.${source} ${delta}`);
+                } else {
+                  row.push("-", "-");
+                }
+              }
+              out.push(`| ${row.join(" | ")} |`);
+            }
+          }
+
+          out.push("");
+          if (drops.length > 0) {
+            out.push(`**Fewer listings than the EU baseline:** ${drops.join(", ")}`);
+          } else if (hasBaseline) {
+            out.push("**No source returned fewer listings than the EU baseline.**");
+          } else {
+            out.push(
+              "No `eu_baseline` supplied. Re-run with the per-source counts from" +
+                " `~/jobetl/logs/crawler.log` to get a delta table."
+            );
+          }
+          out.push("", "### Raw check-sources output", "", "```", raw.trim(), "```");
+
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, out.join("\n") + "\n");
+          fs.writeFileSync("/tmp/counts.json", JSON.stringify(counts, null, 2));
+          console.log(JSON.stringify(counts, null, 2));
+          NODE
+
+      - name: Verdict
+        run: |
+          {
+            echo ""
+            echo "## Exit status"
+            echo ""
+            if [ "${CHECK_EXIT:-0}" = "0" ]; then
+              echo "- \`check:sources\` exited 0: every enabled source returned listings."
+            else
+              echo "- \`check:sources\` exited ${CHECK_EXIT}: at least one source was degraded or errored."
+              echo "  Compare against an EU run before blaming selectors — a US-only zero is a"
+              echo "  geo/WAF result, not a DOM change."
+            fi
+            echo ""
+            echo "Discovery only. Detail extraction runs through \`r.jina.ai\` and leaves from"
+            echo "Jina's network, so this run does **not** exercise the US IP against offer pages."
+          } >> "$GITHUB_STEP_SUMMARY"
