@@ -37,13 +37,15 @@ echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) dumping ${DB_NAME} from ${CONTAINER}"
 # pipefail is set above, so a failing pg_dump aborts before anything is published.
 docker exec "$CONTAINER" pg_dump -U "$DB_USER" -Fc -Z 9 "$DB_NAME" > "$tmp"
 
-# An empty or truncated archive must never be published. `pg_restore --list`
-# reads the archive's own table of contents, which a wrapper checksum cannot.
+# An empty or truncated archive must never be published. Validation runs *inside*
+# the container: the host installs Docker only, so there is no pg_restore binary
+# here. `--list` reads the archive's own table of contents, which a wrapper
+# checksum cannot.
 if [ ! -s "$tmp" ]; then
     echo "refusing to publish an empty dump" >&2
     exit 1
 fi
-if ! pg_restore --list "$tmp" >/dev/null 2>&1; then
+if ! docker exec -i "$CONTAINER" pg_restore --list < "$tmp" >/dev/null 2>&1; then
     echo "refusing to publish a corrupt archive (pg_restore --list failed)" >&2
     exit 1
 fi

@@ -33,11 +33,15 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          # workflow_dispatch lets an operator pick a branch. Without pinning the
+          # ref, that branch would be force-pushed to mirror/master and deployed.
+          ref: master
 
       - name: Push master to the mirror
         env:
           MIRROR_REMOTE: ${{ vars.MIRROR_REMOTE }}
           MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
+          MIRROR_HOST_KEY: ${{ vars.MIRROR_HOST_KEY }}
         run: |
           if [ -z "${MIRROR_REMOTE:-}" ]; then
             echo "::notice::MIRROR_REMOTE is not set; skipping mirror (the VM cannot deploy without it)"
@@ -54,7 +58,7 @@ jobs:
 
           # Pin the host key. StrictHostKeyChecking means a silent empty scan is
           # a hard failure instead of an in-band trust decision; prefer a pinned
-          # fingerprint in MIRROR_HOST_KEY once you have one.
+          # known_hosts line in MIRROR_HOST_KEY once you have one.
           host="$(printf '%s' "$MIRROR_REMOTE" | sed -E 's#^[^@]+@([^:/]+).*#\1#')"
           if [ -n "${MIRROR_HOST_KEY:-}" ]; then
             printf '%s\n' "$MIRROR_HOST_KEY" >> ~/.ssh/known_hosts
@@ -70,4 +74,6 @@ jobs:
 
           # scp-style (git@host:path) is what git accepts natively; prefixing
           # ssh:// makes git read "dandrok" as a port and reject the URL.
-          git push --force "$MIRROR_REMOTE" "HEAD:refs/heads/master"
+          # Push origin/master explicitly: HEAD is whatever ref checkout pinned,
+          # and this must never publish a branch to the mirror.
+          git push --force "$MIRROR_REMOTE" "origin/master:refs/heads/master"

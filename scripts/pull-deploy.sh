@@ -47,6 +47,7 @@ BRANCH="${DEPLOY_BRANCH:-master}"
 LOG_FILE="$REPO_DIR/logs/deploy.log"
 LOCK_FILE="$REPO_DIR/.deploy.lock"
 STATE_FILE="$REPO_DIR/.deploy-state"
+DEPS_FILE="$REPO_DIR/.deps-state"
 
 mkdir -p "$REPO_DIR/logs"
 
@@ -79,51 +80,99 @@ REMOTE_REV="$(git rev-parse "origin/${BRANCH}")"
 # failed build HEAD already equals origin/master, so keying off HEAD would make
 # every later tick — and the manual re-run the error handler asks for — exit
 # immediately and never retry the broken deploy.
+#
+# HEAD is also checked: a rollback of origin/master to the last good revision
+# must still repair a tree left at the bad one.
 LAST_GOOD="$(cat "$STATE_FILE" 2>/dev/null || true)"
-if [ "$REMOTE_REV" = "$LAST_GOOD" ]; then
+CURRENT_REV="$(git rev-parse HEAD)"
+if [ "$REMOTE_REV" = "$LAST_GOOD" ] && [ "$CURRENT_REV" = "$LAST_GOOD" ]; then
     exit 0
 fi
 
-BASE_REV="${LAST_GOOD:-$(git rev-parse HEAD)}"
+BASE_REV="${LAST_GOOD:-$CURRENT_REV}"
 COMMITS_AHEAD="$(git rev-list --count "${BASE_REV}..${REMOTE_REV}" 2>/dev/null || echo '?')"
 log "deploying ${BASE_REV:0:7} -> ${REMOTE_REV:0:7} (${COMMITS_AHEAD} commit(s))"
 
-# Decide before resetting: after a mid-run failure the lockfile change may have
-# been committed to the tree but never installed. On the very first run there is
-# no state file, so HEAD cannot be trusted as a baseline — install unconditionally.
-if [ -z "$LAST_GOOD" ]; then
-    LOCK_FILE_CHANGED=true
-elif git diff --quiet "$BASE_REV" "$REMOTE_REV" -- package-lock.json 2>/dev/null; then
-    LOCK_FILE_CHANGED=false
-else
-    LOCK_FILE_CHANGED=true
-fi
+# Decide whether to reinstall by comparing the *installed* lockfile hash with the
+# target's, not by diffing two commits. npm ci wipes node_modules, so an
+# interrupted install leaves a tree that no commit comparison can detect; the
+# marker is removed before installing and written only after npm ci succeeds.
+WANT_LOCK="$(git rev-parse "${REMOTE_REV}:package-lock.json" 2>/dev/null || echo none)"
+HAVE_LOCK="$(cat "$DEPS_FILE" 2>/dev/null || true)"
 
 git reset --hard "$REMOTE_REV"
 
-if [ "$LOCK_FILE_CHANGED" = true ] || [ ! -d node_modules ]; then
-    log "package-lock.json changed (or node_modules missing): npm ci"
+if [ "$WANT_LOCK" != "$HAVE_LOCK" ] || [ ! -d node_modules ]; then
+    # Clear the marker before installing: an interrupted npm ci then forces a
+    # reinstall next tick instead of being trusted as complete.
+    rm -f "$DEPS_FILE"
+    log "dependencies out of date (lock ${HAVE_LOCK:0:7} -> ${WANT_LOCK:0:7}): npm ci"
     npm ci --no-audit --no-fund
+    printf '%s\n' "$WANT_LOCK" > "$DEPS_FILE"
 else
-    log "package-lock.json unchanged: skipping npm ci"
+    log "dependencies already match ${WANT_LOCK:0:7}: skipping npm ci"
 fi
 
 log "running migrations"
 npm run db:migrate
 
+# tsup --clean and vite build both empty their output directory before compiling,
+# so a failed build would leave the host with no bundle at all — and the scrape
+# cron would then fail until the next successful deploy. Keep the previous
+# output and put it back if either build fails.
 log "building backend and UI"
-npm run build
-npm run build:ui
+rm -rf dist.prev ui/dist.prev
+[ -d dist ] && cp -a dist dist.prev
+[ -d ui/dist ] && cp -a ui/dist ui/dist.prev
+
+if ! npm run build; then
+    log "backend build failed; restoring the previous dist/"
+    rm -rf dist
+    [ -d dist.prev ] && mv dist.prev dist
+    exit 1
+fi
+
+if ! npm run build:ui; then
+    log "UI build failed; restoring the previous ui/dist/"
+    rm -rf ui/dist
+    [ -d ui/dist.prev ] && mv ui/dist.prev ui/dist
+    exit 1
+fi
+
+rm -rf dist.prev ui/dist.prev
 
 log "reloading pm2"
 # startOrReload is the idempotent form: it starts an app that is not running and
-# reloads one that is, and its exit status reports failure. A `reload || start`
-# chain would report success whenever `start` succeeded, letting a broken reload
-# be recorded as a good deploy.
+# reloads one that is. Its exit status only covers the spawn, though, so a crash
+# on startup is checked separately below.
 npx pm2 startOrReload ecosystem.config.cjs --env production
 
-# Only now is the revision "good": pm2 is running the new bundle and the PM2
-# process list has been saved, so a reboot restores this version.
+# Readiness gate. Without it a process that dies on startup (EADDRINUSE, a bad
+# import, missing env) would still be recorded as a good deploy and never
+# retried. /api/jobs is 401 without a session — any HTTP status proves the
+# listener is up, which is exactly what this needs to know.
+API_PROBE_URL="${API_PROBE_URL:-http://127.0.0.1:3001/api/jobs}"
+log "waiting for the API to accept connections"
+api_up=false
+for _ in $(seq 1 20); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$API_PROBE_URL" 2>/dev/null || true)"
+    case "$code" in
+        200|401|403)
+            api_up=true
+            break
+            ;;
+    esac
+    sleep 1
+done
+
+if [ "$api_up" != true ]; then
+    log "the API did not answer within 20s (last status: ${code:-none}); not recording this revision"
+    npx pm2 logs jobetl-api --lines 20 --nostream 2>/dev/null || true
+    exit 1
+fi
+
+# Only now is the revision "good": the new bundle answered on its port and the
+# PM2 process list is saved, so a reboot restores this version.
 npx pm2 save --force >/dev/null 2>&1 || true
 printf '%s\n' "$REMOTE_REV" > "$STATE_FILE"
 

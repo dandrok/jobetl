@@ -20,3 +20,4 @@ cv-ai.md
 logs/
 .deploy.lock
 .deploy-state
+.deps-state

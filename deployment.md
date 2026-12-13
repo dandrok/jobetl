@@ -101,12 +101,14 @@ gcloud compute instances create jobetl \
   --image-project=ubuntu-os-cloud \
   --boot-disk-type=pd-standard \
   --boot-disk-size=30GB \
-  --network-interface=subnet=jobetl-use1,stack-type=IPV4_IPV6 \
-  --no-address \
+  --network-interface=subnet=jobetl-use1,stack-type=IPV4_IPV6,no-address \
   --tags=jobetl
 ```
 
-- `--no-address` is the whole point: **no external IPv4**. That removes the
+- `no-address` inside `--network-interface` is what suppresses the external IPv4.
+  It must be a *network-interface key*: the top-level `--no-address` flag is
+  mutually exclusive with `--network-interface`, so combining them fails.
+- `no-address` is the whole point: **no external IPv4**. That removes the
   ~$3.65/month address charge and is why `nofluffjobs` is disabled (it is the
   only IPv4-only source).
 - `--boot-disk-type=pd-standard --boot-disk-size=30GB` is the Always Free
@@ -128,7 +130,19 @@ gcloud compute instances describe $INSTANCE --zone=$ZONE \
   --format='value(networkInterfaces[0].accessConfigs[0].natIP)'
 ```
 
-SSH:
+SSH needs a key for the `ubuntu` user before the direct command can work — the
+image does not accept passwords. If you have not already put a key in project
+metadata, add yours now:
+
+```bash
+gcloud compute instances add-metadata jobetl \
+  --zone=us-east1-b \
+  --metadata-from-file ssh-keys=/dev/stdin <<EOF
+ubuntu:$(cat ~/.ssh/id_ed25519.pub)
+EOF
+```
+
+Then:
 
 ```bash
 # direct over IPv6 (needs the firewall rule from step 2)
@@ -208,9 +222,14 @@ GitHub at all.** The pull-deploy model therefore needs a dual-stack git remote:
    `git@codeberg.org:dandrok/jobetl.git`. Optionally set `MIRROR_HOST_KEY` to a
    pinned `known_hosts` line — otherwise the workflow scans the host key at run
    time and fails if the scan returns nothing.
-2. Every push to `master` now force-pushes the same SHAs there
+2. Run the mirror workflow **once, manually** (Actions → *Mirror to a dual-stack
+   remote* → *Run workflow*) and wait for it to succeed. Setting the secret and
+   variable does not trigger it, and an empty mirror cannot be cloned.
+3. Every later push to `master` force-pushes the same SHAs there
    (`.github/workflows/mirror.yml`). Because SHAs are preserved,
-   `.deploy-state` on the VM stays meaningful.
+   `.deploy-state` on the VM stays meaningful. The workflow always publishes
+   `origin/master`, so a manual dispatch on another branch cannot publish that
+   branch by accident.
 
 Then clone **from the mirror**, with a read-only deploy key:
 
@@ -247,6 +266,22 @@ docker compose up -d          # postgres on 127.0.0.1:5432 only
 npm run db:migrate
 npm run build
 npm run build:ui
+```
+
+**Before starting the API, fill in `.env`.** `.env.example` leaves every key
+empty, and the app starts happily with empty values — it will simply never
+scrape, score or email. The AWS `.env` is staged on your laptop as
+`env.from-aws` in step 6; copy the values across by hand (the AWS file also
+contains a `DATABASE_URL` pointing at the old host, which must not be carried
+over), then confirm:
+
+```bash
+grep -E '^(DATABASE_URL|DEEPSEEK_API_KEY|DASHBOARD_PASSWORD_HASH)=' .env | sed 's/=.*/=<set>/'
+```
+
+Then start and verify:
+
+```bash
 npx pm2 start ecosystem.config.cjs --env production
 
 # survive a reboot: pm2's process list is not persistent by default
@@ -254,6 +289,9 @@ npx pm2 startup systemd -u ubuntu --hp /home/ubuntu
 # → run the sudo command it prints, then:
 npx pm2 save
 systemctl is-enabled pm2-ubuntu    # enabled
+
+# the API must answer on loopback (401 without a session is correct)
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3001/api/jobs
 ```
 
 `ecosystem.config.cjs` runs `dist/cli.js serve`, not `tsx src/cli.ts serve`: the
@@ -266,6 +304,16 @@ in step 6 — this host cannot reach the old box, and the old box has no IPv6.
 
 There is no direct IPv6 route between the two hosts, so stage the dump through
 your laptop.
+
+**Freeze AWS writes first.** The GCP scrape has not started yet, but the AWS
+crontab still runs twice a day; anything written between this dump and the AWS
+stop in section 11 is never copied and is lost on termination:
+
+```bash
+# --- on the AWS box: stop the scrape before dumping ---
+crontab -l | grep -v 'cli.js scrape' | crontab -
+npx pm2 stop jobetl-api 2>/dev/null || true   # optional: closes the dashboard
+```
 
 ```bash
 # --- on the AWS box ---
@@ -280,7 +328,9 @@ scp ubuntu@<ec2-ip>:~/jobetl/cv.md .
 scp ubuntu@<ec2-ip>:~/jobetl/cv-ai.md .
 scp ubuntu@<ec2-ip>:~/jobetl/.env ./env.from-aws     # secrets: diff, never commit
 
-scp jobetl-*.dump cv.md cv-ai.md ubuntu@<gcp-ipv6>:~/
+# IPv6 destinations MUST be bracketed, or scp reads the colons as a path
+# separator and the copy silently goes to the wrong place.
+scp jobetl-*.dump cv.md cv-ai.md 'ubuntu@[<gcp-ipv6>]:~/'
 
 # --- on the GCP box ---
 mv ~/cv.md ~/cv-ai.md ~/jobetl/
@@ -395,7 +445,9 @@ Checklist before you touch AWS:
 - [ ] no `nofluffjobs` errors in the log (it is disabled, so it should be
       absent entirely)
 
-Run it like this for **3–5 days** before deleting anything.
+Run it like this for **3–5 days** before deleting anything. If anything was
+written on AWS after the step-6 dump (a manual scrape, a status change), repeat
+the dump and restore first — the restore steps are re-runnable by design.
 
 ```bash
 # --- AWS teardown, in this order ---
