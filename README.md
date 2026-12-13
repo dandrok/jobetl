@@ -20,7 +20,7 @@ The pipeline discovers listings from supported job boards, extracts full offer d
 - **Storage:** Containerized PostgreSQL managed with **Drizzle ORM**
 - **Dashboard:** Svelte 5 + Vite (behind an authenticated Node.js API with Argon2 verification)
 - **Alerts:** Resend Email API (consolidated multi-profile digests + scraper health telemetry)
-- **Automation:** GitHub Actions (CI) + host-level cron (pull-deploy and scrape)
+- **Automation:** GitHub Actions (CI only) + host-level cron (scrape, backup)
 
 ---
 
@@ -263,12 +263,12 @@ Production runs on a **Google Cloud Always Free `e2-micro`** (IPv6-only, no exte
 - **Hosting & Isolation:** Ubuntu Linux, 1 GB RAM + 2 GB swap. Node binds strictly to loopback (`127.0.0.1:3001`) and is supervised by **PM2** (`ecosystem.config.cjs`), running the compiled `dist/cli.js serve` rather than `tsx`.
 - **No public listener:** Nginx listens on `127.0.0.1:8080` only and is reached through an SSH tunnel. There is no certificate, no public DNS record and no open 80/443 — SSH encrypts the hop, and the loopback vhost lives in `ops/nginx/jobetl-loopback.conf`.
 - **Database Security:** PostgreSQL runs in Docker bound to `127.0.0.1:5432`. It is never exposed; inspect it with `ssh -N -L 5433:127.0.0.1:5432` plus `npm run db:studio`.
-- **Scheduling (Cron):** Two entries, both holding the same `flock` so they never overlap — see `ops/crontab.example`:
+- **Scheduling (Cron):** Two entries, both holding the same `flock` so a scrape never overlaps a deploy — see `ops/crontab.example`:
   ```text
-  */5 * * * *  scripts/pull-deploy.sh                     # pull-deploy: no-op unless origin/master moved
-  0 11,19 * * *  node dist/cli.js scrape                  # compiled bundle, not tsx/npm run dev
+  0 11,19 * * *  node dist/cli.js scrape                 # compiled bundle, not tsx/npm run dev
+  15 3 * * *     ops/backup-db.sh                        # validated nightly dump
   ```
-  Output lands in `logs/crawler.log` and `logs/deploy.log`; rotate with `/etc/logrotate.d/jobetl` to prevent disk exhaustion:
+  Output lands in `logs/crawler.log` and `logs/backup.log`; rotate with `/etc/logrotate.d/jobetl` to prevent disk exhaustion:
   ```text
   /home/ubuntu/jobetl/logs/*.log {
       daily
@@ -280,8 +280,8 @@ Production runs on a **Google Cloud Always Free `e2-micro`** (IPv6-only, no exte
       copytruncate
   }
   ```
-- **Continuous Deployment:** Pull-based. GitHub-hosted runners have no IPv6 egress, so the push-over-SSH workflow is retired (it remains as a `workflow_dispatch` stub that explains why). `scripts/pull-deploy.sh` fetches `origin/master`, reinstalls only when `package-lock.json` changed, runs migrations, rebuilds `dist/` and `ui/dist/`, and reloads PM2.
-- **IPv4-only dependencies:** the host has no IPv4 egress, so `nofluffjobs` is disabled in `src/core/config.ts` — it is the only one of the eight supported sources without an AAAA record. The **four boards enabled by default** (`justjoin.it`, `bulldogjob`, `pracuj.pl`, `thesmartjobs`) plus the three optional remote feeds are all dual-stack, as are Jina, DeepSeek, Resend, Notion, npm, Docker Hub and the Ubuntu archive. **`github.com` is not**, which is why deploys go through a dual-stack mirror (`.github/workflows/mirror.yml`).
+- **Deployment:** Pushed from the operator's laptop (`ops/deploy-local.example.sh` → gitignored `scripts/deploy.local.sh`). The VM is IPv6-only, `github.com` has no AAAA record so it cannot fetch its own source, and GitHub-hosted runners have no IPv6 egress so they cannot SSH to it. The script rsyncs the tree, then builds and reloads under the same `flock` the scraper uses, with a readiness check before the revision is recorded. `.github/workflows/deploy.yml` is a `workflow_dispatch` stub that explains this.
+- **IPv4-only dependencies:** the host has no IPv4 egress, so `nofluffjobs` is disabled in `src/core/config.ts` — it is the only one of the eight supported sources without an AAAA record. The **four boards enabled by default** (`justjoin.it`, `bulldogjob`, `pracuj.pl`, `thesmartjobs`) plus the three optional remote feeds are all dual-stack, as are Jina, DeepSeek, Resend and Notion, and the install path (npm, Docker Hub, Ubuntu archive, NodeSource).
 
 ---
 

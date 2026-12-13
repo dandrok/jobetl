@@ -3,22 +3,24 @@
 # Install with `crontab -e` as the deploy user (ubuntu), not root: the checkout,
 # node_modules and PM2 daemon all belong to that user.
 #
-# Everything runs through `flock` on the same lock file the deploy script uses,
-# so a scrape and a deploy can never overlap. Cron times are the VM's timezone,
-# which is UTC on the default Ubuntu image.
+# There is no deploy cron: the host cannot reach github.com (no AAAA) and no
+# runner can reach the host (no IPv6 on GitHub-hosted runners), so deploys are
+# pushed from your laptop — see ops/deploy-local.example.sh. That script takes
+# the same flock as the scrape below, so the two can never overlap.
+#
+# Cron times are the VM's timezone, which is UTC on the default Ubuntu image.
 
 SHELL=/bin/bash
 PATH=/usr/local/bin:/usr/bin:/bin
 
-# Pull-deploy every 5 minutes. Exits silently when origin/master has not moved.
-*/5 * * * * /home/ubuntu/jobetl/scripts/pull-deploy.sh >> /home/ubuntu/jobetl/logs/cron-deploy.log 2>&1
-
-# Scrape twice daily. Uses the compiled bundle, not `tsx`: the dev runner costs
-# ~100 MB of extra RSS, which matters on a 1 GB e2-micro.
-# `node dist/cli.js scrape` also implies the tree must be built; pull-deploy
-# guarantees that on every commit.
+# Scrape twice daily, using the compiled bundle. `npm run dev`/tsx would cost
+# ~100 MB of extra RSS on a 1 GB e2-micro, and `node dist/cli.js scrape` requires
+# the tree to be built — the deploy script guarantees that.
 #
 # ENABLE THIS ONLY AT CUTOVER (deployment.md section 11b). Until the data
 # restore is verified, a GCP scrape makes the counts diverge and any re-restore
 # would overwrite its rows.
 0 11,19 * * * cd /home/ubuntu/jobetl && flock -w 3600 .deploy.lock node dist/cli.js scrape >> /home/ubuntu/jobetl/logs/crawler.log 2>&1
+
+# Nightly database backup, validated before it is published.
+15 3 * * * /home/ubuntu/jobetl/ops/backup-db.sh >> /home/ubuntu/jobetl/logs/backup.log 2>&1
