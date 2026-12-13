@@ -219,9 +219,20 @@ GitHub at all.** The pull-deploy model therefore needs a dual-stack git remote:
    host (Codeberg and GitLab both publish AAAA records), add a write deploy key
    there, put the private key in the repository secret `MIRROR_SSH_KEY`, and set
    the repository variable `MIRROR_REMOTE`, e.g.
-   `git@codeberg.org:dandrok/jobetl.git`. Optionally set `MIRROR_HOST_KEY` to a
-   pinned `known_hosts` line — otherwise the workflow scans the host key at run
-   time and fails if the scan returns nothing.
+   `git@codeberg.org:dandrok/jobetl.git`.
+   **`MIRROR_HOST_KEY` is required** (the workflow fails without it): a complete
+   `known_hosts` line for the mirror host, verified out of band. Fetch it once on
+   a machine you trust and check the fingerprint against the host's published
+   key before pasting:
+
+   ```bash
+   ssh-keyscan -t ed25519 codeberg.org 2>/dev/null | tee /tmp/cb.key
+   ssh-keygen -lf /tmp/cb.key      # compare with Codeberg's published fingerprint
+   ```
+
+   Paste the single line from `/tmp/cb.key` into the variable. The workflow
+   deliberately does **not** fall back to scanning: `ssh-keyscan` retrieves the
+   key over the same connection it is supposed to authenticate.
 2. Run the mirror workflow **once, manually** (Actions → *Mirror to a dual-stack
    remote* → *Run workflow*) and wait for it to succeed. Setting the secret and
    variable does not trigger it, and an empty mirror cannot be cloned.
@@ -231,9 +242,13 @@ GitHub at all.** The pull-deploy model therefore needs a dual-stack git remote:
    `origin/master`, so a manual dispatch on another branch cannot publish that
    branch by accident.
 
-Then clone **from the mirror**, with a read-only deploy key:
+Then clone **from the mirror**, with a read-only deploy key. Pin the host key
+first — the first clone would otherwise trust whatever key answers:
 
 ```bash
+ssh-keyscan -t ed25519 codeberg.org 2>/dev/null >> ~/.ssh/known_hosts
+# verify before trusting: ssh-keygen -lf ~/.ssh/known_hosts | grep codeberg
+
 ssh-keygen -t ed25519 -C jobetl-deploy -f ~/.ssh/jobetl_deploy -N ''
 cat ~/.ssh/jobetl_deploy.pub
 # → add it on the mirror host as a read-only deploy key

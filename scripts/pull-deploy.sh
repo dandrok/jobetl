@@ -27,6 +27,9 @@ set -euo pipefail
 if [ "${JOBETL_PULL_DEPLOY_REEXEC:-}" != "1" ]; then
     REPO_DIR_FROM_SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
     private_copy="$(mktemp /tmp/jobetl-pull-deploy.XXXXXX.sh)"
+    # If exec fails, control returns here (and set -e exits); clean up in that
+    # case so a failed hand-off cannot leave a stray copy in /tmp.
+    trap 'rm -f "$private_copy"' EXIT
     cp "${BASH_SOURCE[0]}" "$private_copy"
     chmod +x "$private_copy"
     JOBETL_PULL_DEPLOY_REEXEC=1 JOBETL_REPO_DIR="$REPO_DIR_FROM_SOURCE" \
