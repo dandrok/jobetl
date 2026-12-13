@@ -33,6 +33,13 @@ if [ "${JOBETL_PULL_DEPLOY_REEXEC:-}" != "1" ]; then
         exec "$private_copy" "$@"
 fi
 
+# The child inherits the copy as an open file: unlinking it now keeps it
+# readable for the life of this process while leaving nothing in /tmp. Only do
+# this for a path this script created, never for the checkout's own copy.
+case "${BASH_SOURCE[0]}" in
+    /tmp/jobetl-pull-deploy.*) rm -f "${BASH_SOURCE[0]}" 2>/dev/null || true ;;
+esac
+
 REPO_DIR="${JOBETL_REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO_DIR"
 
@@ -82,10 +89,14 @@ COMMITS_AHEAD="$(git rev-list --count "${BASE_REV}..${REMOTE_REV}" 2>/dev/null |
 log "deploying ${BASE_REV:0:7} -> ${REMOTE_REV:0:7} (${COMMITS_AHEAD} commit(s))"
 
 # Decide before resetting: after a mid-run failure the lockfile change may have
-# been committed to the tree but never installed.
-LOCK_FILE_CHANGED=true
-if git diff --quiet "$BASE_REV" "$REMOTE_REV" -- package-lock.json 2>/dev/null; then
+# been committed to the tree but never installed. On the very first run there is
+# no state file, so HEAD cannot be trusted as a baseline — install unconditionally.
+if [ -z "$LAST_GOOD" ]; then
+    LOCK_FILE_CHANGED=true
+elif git diff --quiet "$BASE_REV" "$REMOTE_REV" -- package-lock.json 2>/dev/null; then
     LOCK_FILE_CHANGED=false
+else
+    LOCK_FILE_CHANGED=true
 fi
 
 git reset --hard "$REMOTE_REV"
@@ -105,10 +116,11 @@ npm run build
 npm run build:ui
 
 log "reloading pm2"
-# `reload` is a no-op for fork mode but works for cluster mode; fall back to
-# `start` on a cold host. Trailing `|| true` is deliberately absent: a failed
-# reload must surface through the ERR trap.
-npx pm2 reload ecosystem.config.cjs --env production || npx pm2 start ecosystem.config.cjs --env production
+# startOrReload is the idempotent form: it starts an app that is not running and
+# reloads one that is, and its exit status reports failure. A `reload || start`
+# chain would report success whenever `start` succeeded, letting a broken reload
+# be recorded as a good deploy.
+npx pm2 startOrReload ecosystem.config.cjs --env production
 
 # Only now is the revision "good": pm2 is running the new bundle and the PM2
 # process list has been saved, so a reboot restores this version.

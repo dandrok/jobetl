@@ -52,10 +52,22 @@ jobs:
           printf '%s\n' "$MIRROR_SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
 
-          # Pin the host key from the remote's own resolution instead of trusting
-          # a full keyscan dump.
+          # Pin the host key. StrictHostKeyChecking means a silent empty scan is
+          # a hard failure instead of an in-band trust decision; prefer a pinned
+          # fingerprint in MIRROR_HOST_KEY once you have one.
           host="$(printf '%s' "$MIRROR_REMOTE" | sed -E 's#^[^@]+@([^:/]+).*#\1#')"
-          ssh-keyscan -H "$host" >> ~/.ssh/known_hosts 2>/dev/null
+          if [ -n "${MIRROR_HOST_KEY:-}" ]; then
+            printf '%s\n' "$MIRROR_HOST_KEY" >> ~/.ssh/known_hosts
+          else
+            scanned="$(ssh-keyscan -H "$host" 2>/dev/null)"
+            if [ -z "$scanned" ]; then
+              echo "::error::ssh-keyscan returned nothing for $host"
+              exit 1
+            fi
+            printf '%s\n' "$scanned" >> ~/.ssh/known_hosts
+          fi
+          git config --global core.sshCommand "ssh -o StrictHostKeyChecking=yes"
 
-          # Commits keep their SHAs, so .deploy-state on the VM stays valid.
-          git push --force "ssh://${MIRROR_REMOTE}" "HEAD:refs/heads/master"
+          # scp-style (git@host:path) is what git accepts natively; prefixing
+          # ssh:// makes git read "dandrok" as a port and reject the URL.
+          git push --force "$MIRROR_REMOTE" "HEAD:refs/heads/master"
