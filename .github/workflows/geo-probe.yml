@@ -95,6 +95,11 @@ jobs:
             esac
           } >> "$GITHUB_STEP_SUMMARY"
 
+          # Downstream steps must not label counts by geography this step did not
+          # actually verify: `runs-on: ubuntu-latest` selects an OS image, not a
+          # region, and the trace can fail.
+          echo "PROBE_EGRESS_LOC=${ipv4_loc:-unknown}" >> "$GITHUB_ENV"
+
       - name: Raw HTTP probe (before adapters)
         run: |
           set -uo pipefail
@@ -116,10 +121,14 @@ jobs:
             https://bulldogjob.com/ \
             https://it.pracuj.pl/ \
             https://thesmartjobs.com/ ; do
+            # Capture headers from the same GET that produces the status code.
+            # `curl -I` would send a second HEAD request, which can return a
+            # different status (e.g. 405) and drop a cf-mitigated marker.
+            hdrs_file="$(mktemp)"
             # No `|| echo` fallback: curl's -w output is written even on a failed
             # transfer, so appending a second record would shift every column.
             # A failure lands as http_code 000, which is what we want to show.
-            out="$(curl -sS --max-time 30 -o /dev/null \
+            out="$(curl -sS --max-time 30 -D "$hdrs_file" -o /dev/null \
               -A "$UA" \
               -H 'Accept-Language: en-US,en;q=0.9,pl;q=0.8' \
               -w '%{http_code}|%{size_download}|%{time_total}|%{redirect_url}' \
@@ -131,10 +140,10 @@ jobs:
             bytes="$(printf '%s' "$out" | cut -d'|' -f2)"
             secs="$(printf '%s' "$out" | cut -d'|' -f3)"
             redirect="$(printf '%s' "$out" | cut -d'|' -f4)"
-            hdrs="$(curl -sSI --max-time 30 -A "$UA" "$url" 2>/dev/null \
-              | tr -d '\r' \
+            hdrs="$(tr -d '\r' < "$hdrs_file" 2>/dev/null \
               | awk 'BEGIN{IGNORECASE=1} /^server:|^cf-mitigated:|^location:/{printf "%s ", $0}' \
               | cut -c1-80 || true)"
+            rm -f "$hdrs_file"
             echo "| \`$url\` | $code | $bytes | $secs | ${redirect:--} | ${hdrs:--} |" >> "$GITHUB_STEP_SUMMARY"
           done
 
@@ -163,7 +172,12 @@ jobs:
           async function query(host, type) {
             const url = `https://cloudflare-dns.com/dns-query?name=${host}&type=${type}`;
             try {
-              const res = await fetch(url, { headers: { accept: "application/dns-json" } });
+              const res = await fetch(url, {
+                headers: { accept: "application/dns-json" },
+                // A resolver that stalls mid-body would otherwise hold this loop
+                // until the job timeout and starve the discovery step.
+                signal: AbortSignal.timeout(8000)
+              });
               if (!res.ok) return { ok: false, reason: `HTTP ${res.status}`, types: [] };
               const body = await res.json();
               return {
@@ -180,7 +194,9 @@ jobs:
             const rows = [];
             for (const host of hosts) {
               const [a, aaaa] = await Promise.all([query(host, "A"), query(host, "AAAA")]);
-              const aCell = a.ok ? (a.types.includes(1) || a.types.includes(5) ? "yes" : "no") : "**query failed**";
+              // A CNAME in the answer is not an IPv4 address: `www` records often
+              // resolve to an alias with no A record in the same response.
+              const aCell = a.ok ? (a.types.includes(1) ? "yes" : "no") : "**query failed**";
               const aaaaCell = aaaa.ok ? (aaaa.types.includes(28) ? "yes" : "**no**") : "**query failed**";
               rows.push(`| \`${host}\` | ${aCell} | ${aaaaCell} |`);
               if (!a.ok || !aaaa.ok) {
@@ -246,13 +262,25 @@ jobs:
           }
 
           let baseline = {};
-          if (process.env.EU_BASELINE && process.env.EU_BASELINE.trim()) {
+          const baselineRequested = Boolean(process.env.EU_BASELINE && process.env.EU_BASELINE.trim());
+          if (baselineRequested) {
             try {
               const parsed = JSON.parse(process.env.EU_BASELINE);
               // `null`, arrays and scalars all parse successfully; only a plain
               // object is a usable key→count map, and Object.keys(null) throws.
               if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                baseline = parsed;
+                // Number(false) === 0 and Number("") === 0, so a non-numeric
+                // value must not silently become a real baseline.
+                const valid = {};
+                const rejected = [];
+                for (const [key, value] of Object.entries(parsed)) {
+                  if (Number.isInteger(value) && value >= 0) valid[key] = value;
+                  else rejected.push(`${key}=${JSON.stringify(value)}`);
+                }
+                baseline = valid;
+                if (rejected.length > 0) {
+                  console.log(`::warning::eu_baseline entries must be non-negative integers, ignoring: ${rejected.join(", ")}`);
+                }
               } else {
                 console.log("::warning::eu_baseline must be a JSON object, ignoring it");
               }
@@ -269,8 +297,20 @@ jobs:
               .filter(Boolean)
           );
 
-          const out = ["", "## Discovery counts (US runner)", ""];
-          const header = ["Profile", "Source", "Status", "US", ...(hasBaseline ? ["EU", "delta"] : [])];
+          const egressLoc = String(process.env.PROBE_EGRESS_LOC || "unknown").trim();
+          const egressVerified = /^[A-Z]{2}$/.test(egressLoc);
+          const egressLabel = egressVerified ? egressLoc : "unknown";
+
+          const out = ["", `## Discovery counts (runner egress: ${egressLabel})`, ""];
+          if (!egressVerified || egressLoc !== "US") {
+            out.push(
+              `> **Runner egress was ${egressLabel}, not verified as US.** These counts` +
+                " describe one runner's behaviour; they do not establish US behaviour",
+              "> on their own. Re-run before attributing any difference to geography.",
+              ""
+            );
+          }
+          const header = ["Profile", "Source", "Status", `Runner (${egressLabel})`, ...(hasBaseline ? ["EU", "delta"] : [])];
           out.push(`| ${header.join(" | ")} |`);
           out.push(`|${header.map(() => "---").join("|")}|`);
 
@@ -287,6 +327,7 @@ jobs:
           let compared = 0;
           let comparedDirect = 0;
           let rowCount = 0;
+          let comparable = 0;
 
           for (const [profileName, sources] of Object.entries(counts)) {
             for (const [source, data] of Object.entries(sources)) {
@@ -297,11 +338,18 @@ jobs:
                 data.status,
                 String(data.listings)
               ];
+              // A skipped source was never queried (e.g. a profile-disabled
+              // board). Comparing it to a baseline would invent a drop, and an
+              // enabled source returning a real 0 must still be compared.
+              const skipped = /⏭/.test(data.status);
+              if (!skipped) comparable += 1;
               if (hasBaseline) {
                 const scopedKey = `${profileName}.${source}`;
                 const flatKey = profileName === "software" ? source : undefined;
                 const eu = Number(lookupBaseline(profileName, source));
-                if (Number.isFinite(eu)) {
+                if (skipped) {
+                  row.push("-", "skipped");
+                } else if (Number.isFinite(eu)) {
                   compared += 1;
                   if (!proxied.has(source)) comparedDirect += 1;
                   matchedBaselineKeys.add(scopedKey in baseline ? scopedKey : flatKey);
@@ -331,8 +379,11 @@ jobs:
 
           if (!hasBaseline) {
             out.push(
-              "No `eu_baseline` supplied. Re-run with the per-source counts from" +
-                " `~/jobetl/logs/crawler.log` to get a delta table."
+              baselineRequested
+                ? "**No usable `eu_baseline` entries.** Keys are `<profile>.<source>` and" +
+                    " values must be non-negative integers; nothing was compared."
+                : "No `eu_baseline` supplied. Re-run with the per-source counts from" +
+                    " `~/jobetl/logs/crawler.log` to get a delta table."
             );
           } else if (compared === 0) {
             out.push(
@@ -340,14 +391,21 @@ jobs:
                 " source, so nothing was compared. Keys are `<profile>.<source>`" +
                 " (e.g. `software.pracujpl`)."
             );
+          } else if (comparedDirect === 0) {
+            out.push(
+              "**Inconclusive for direct sources:** no direct source had a baseline to" +
+                ` compare against. Only Jina-proxied sources were comparable (${compared}` +
+                " row(s)), and their counts come from Jina, not this runner."
+            );
+            if (unmatchedLine) out.push(unmatchedLine);
           } else if (drops.length > 0) {
             out.push(`**Fewer listings from this runner's IP:** ${drops.join(", ")}`);
-            if (unmatchedLine) out.push(unmatchedLine);
-          } else if (proxiedDrops.length > 0 && comparedDirect === 0) {
             out.push(
-              "**Inconclusive for direct sources:** no direct source had a baseline" +
-                ` to compare against. Only proxied sources were comparable (${proxiedDrops.join(", ")}),` +
-                " and their counts come from Jina, not this runner."
+              "",
+              "A drop is a **signal to investigate, not a cause**. An upstream outage" +
+                " or a bad keyword set produces the same result. Before attributing it" +
+                " to geography or a WAF, run the EU box at the same revision and" +
+                " configuration, ideally the same hour."
             );
             if (unmatchedLine) out.push(unmatchedLine);
           } else if (proxiedDrops.length > 0) {
@@ -357,10 +415,10 @@ jobs:
                 " from Jina, not this runner — see the footnote."
             );
             if (unmatchedLine) out.push(unmatchedLine);
-          } else if (compared < rowCount) {
+          } else if (compared < comparable) {
             out.push(
-              `**No decrease among the ${compared} of ${rowCount} rows that had a` +
-                " baseline.** Unmatched rows show `-`; treat this as partial evidence."
+              `**No decrease among the ${compared} of ${comparable} comparable rows that` +
+                " had a baseline.** Unmatched rows show `-`; treat this as partial evidence."
             );
           } else {
             out.push("**No source returned fewer listings than the EU baseline.**");
@@ -378,6 +436,9 @@ jobs:
 
           fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, out.join("\n") + "\n");
           fs.writeFileSync("/tmp/counts.json", JSON.stringify(counts, null, 2));
+          // Lets the verdict step tell "the CLI found a bad source" apart from
+          // "the CLI never ran".
+          fs.appendFileSync(process.env.GITHUB_ENV, `ROWS_PARSED=${rowCount}\n`);
           console.log(JSON.stringify(counts, null, 2));
           NODE
 
@@ -389,12 +450,17 @@ jobs:
             echo ""
             if [ "${CHECK_EXIT:-0}" = "0" ]; then
               echo "- \`check:sources\` exited 0: every enabled source returned listings."
+            elif [ "${ROWS_PARSED:-0}" = "0" ]; then
+              echo "- \`check:sources\` exited ${CHECK_EXIT} before printing any source row."
+              echo "  That is a **diagnostic failure** (missing env, import error, network"
+              echo "  blocked), not a source failure. Nothing above is a scraping result."
             else
               echo "- \`check:sources\` exited ${CHECK_EXIT}: at least one source was degraded or errored."
-              echo "  Compare against an EU run before blaming selectors — a US-only zero is a"
-              echo "  geo/WAF result, not a DOM change."
+              echo "  Compare against an EU run before blaming selectors — a runner-only zero"
+              echo "  is a geo/WAF candidate, not a DOM change."
             fi
             echo ""
             echo "Discovery only. Detail extraction runs through \`r.jina.ai\` and leaves from"
-            echo "Jina's network, so this run does **not** exercise the US IP against offer pages."
+            echo "Jina's network, so this run does **not** exercise this runner's IP against"
+            echo "offer pages."
           } >> "$GITHUB_STEP_SUMMARY"
