@@ -270,10 +270,12 @@ npm ci --no-audit --no-fund
 # the digest contains '$'. Paste the printed line into .env.
 npm run hash:password
 
-# Check a candidate against the digest in .env WITHOUT changing it — this is how
-# you confirm the password you think you set is the one the server accepts.
-# (Argon2id is one-way; this verifies, it cannot recover.)
-npm run verify:password
+# Check a candidate against a digest WITHOUT changing anything — this is how you
+# confirm the password you think you set is the one that digest accepts.
+# (Argon2id is one-way; this verifies, it cannot recover.) The digest is passed
+# explicitly: it is never read from .env, so you can check a digest from another
+# machine without editing this one.
+npm run verify:password -- --hash '$argon2id$v=19$m=19456,t=2,p=1$...'
 ```
 
 **Fill in `.env` before `docker compose up`, not after.** The Postgres volume
