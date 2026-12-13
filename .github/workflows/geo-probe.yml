@@ -140,8 +140,11 @@ jobs:
             bytes="$(printf '%s' "$out" | cut -d'|' -f2)"
             secs="$(printf '%s' "$out" | cut -d'|' -f3)"
             redirect="$(printf '%s' "$out" | cut -d'|' -f4)"
+            # tolower() for matching, print the original record: IGNORECASE is a
+            # gawk extension and the runner's default awk (mawk) ignores it,
+            # which would drop `Server:`/`Cf-Mitigated:` in title case.
             hdrs="$(tr -d '\r' < "$hdrs_file" 2>/dev/null \
-              | awk 'BEGIN{IGNORECASE=1} /^server:|^cf-mitigated:|^location:/{printf "%s ", $0}' \
+              | awk '{ lowered = tolower($0) } lowered ~ /^(server|cf-mitigated|location):/ { printf "%s ", $0 }' \
               | cut -c1-80 || true)"
             rm -f "$hdrs_file"
             echo "| \`$url\` | $code | $bytes | $secs | ${redirect:--} | ${hdrs:--} |" >> "$GITHUB_STEP_SUMMARY"
