@@ -39,6 +39,7 @@ cd "$REPO_DIR"
 BRANCH="${DEPLOY_BRANCH:-master}"
 LOG_FILE="$REPO_DIR/logs/deploy.log"
 LOCK_FILE="$REPO_DIR/.deploy.lock"
+STATE_FILE="$REPO_DIR/.deploy-state"
 
 mkdir -p "$REPO_DIR/logs"
 
@@ -65,19 +66,26 @@ if ! flock -w 1800 9; then
 fi
 
 git fetch --quiet origin "$BRANCH"
-LOCAL_REV="$(git rev-parse HEAD)"
 REMOTE_REV="$(git rev-parse "origin/${BRANCH}")"
 
-if [ "$LOCAL_REV" = "$REMOTE_REV" ]; then
+# Compare against the last *successfully deployed* revision, not HEAD. After a
+# failed build HEAD already equals origin/master, so keying off HEAD would make
+# every later tick — and the manual re-run the error handler asks for — exit
+# immediately and never retry the broken deploy.
+LAST_GOOD="$(cat "$STATE_FILE" 2>/dev/null || true)"
+if [ "$REMOTE_REV" = "$LAST_GOOD" ]; then
     exit 0
 fi
 
-COMMITS_AHEAD="$(git rev-list --count "${LOCAL_REV}..${REMOTE_REV}")"
-log "deploying ${LOCAL_REV:0:7} -> ${REMOTE_REV:0:7} (${COMMITS_AHEAD} commit(s))"
+BASE_REV="${LAST_GOOD:-$(git rev-parse HEAD)}"
+COMMITS_AHEAD="$(git rev-list --count "${BASE_REV}..${REMOTE_REV}" 2>/dev/null || echo '?')"
+log "deploying ${BASE_REV:0:7} -> ${REMOTE_REV:0:7} (${COMMITS_AHEAD} commit(s))"
 
-LOCK_FILE_CHANGED=false
-if ! git diff --quiet "$LOCAL_REV" "$REMOTE_REV" -- package-lock.json; then
-    LOCK_FILE_CHANGED=true
+# Decide before resetting: after a mid-run failure the lockfile change may have
+# been committed to the tree but never installed.
+LOCK_FILE_CHANGED=true
+if git diff --quiet "$BASE_REV" "$REMOTE_REV" -- package-lock.json 2>/dev/null; then
+    LOCK_FILE_CHANGED=false
 fi
 
 git reset --hard "$REMOTE_REV"
@@ -101,5 +109,10 @@ log "reloading pm2"
 # `start` on a cold host. Trailing `|| true` is deliberately absent: a failed
 # reload must surface through the ERR trap.
 npx pm2 reload ecosystem.config.cjs --env production || npx pm2 start ecosystem.config.cjs --env production
+
+# Only now is the revision "good": pm2 is running the new bundle and the PM2
+# process list has been saved, so a reboot restores this version.
+npx pm2 save --force >/dev/null 2>&1 || true
+printf '%s\n' "$REMOTE_REV" > "$STATE_FILE"
 
 log "deployed $(git rev-parse --short HEAD): $(git log -1 --pretty=%s)"

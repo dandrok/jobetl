@@ -281,7 +281,7 @@ Production runs on a **Google Cloud Always Free `e2-micro`** (IPv6-only, no exte
   }
   ```
 - **Continuous Deployment:** Pull-based. GitHub-hosted runners have no IPv6 egress, so the push-over-SSH workflow is retired (it remains as a `workflow_dispatch` stub that explains why). `scripts/pull-deploy.sh` fetches `origin/master`, reinstalls only when `package-lock.json` changed, runs migrations, rebuilds `dist/` and `ui/dist/`, and reloads PM2.
-- **IPv4-only sources:** `nofluffjobs` is disabled in `src/core/config.ts` because the host has no IPv4 egress at all. Every other dependency (seven boards, Jina, DeepSeek, Resend, Notion, GitHub, npm, Docker Hub) is reachable over IPv6.
+- **IPv4-only dependencies:** the host has no IPv4 egress, so `nofluffjobs` is disabled in `src/core/config.ts` (it is the only scraped source without an AAAA record). Every other scrape/runtime dependency is dual-stack — six boards, Jina, DeepSeek, Resend, Notion, npm, Docker Hub and the Ubuntu archive. **`github.com` is not**, which is why deploys go through a dual-stack mirror (`.github/workflows/mirror.yml`).
 
 ---
 

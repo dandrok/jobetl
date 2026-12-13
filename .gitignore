@@ -19,3 +19,4 @@ backend-node-auth.md
 cv-ai.md
 logs/
 .deploy.lock
+.deploy-state

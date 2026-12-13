@@ -134,9 +134,33 @@ SSH:
 # direct over IPv6 (needs the firewall rule from step 2)
 ssh -6 ubuntu@<ipv6-address>
 
-# or via IAP, which uses the internal IPv4 and needs no firewall rule
+# or via IAP — but IAP needs its own firewall rule, see below
 gcloud compute ssh jobetl --zone=us-east1-b --tunnel-through-iap
 ```
+
+If you want IAP as a fallback, it needs a rule for Google's forwarding range,
+because IAP dials the instance's *internal* IPv4:
+
+```bash
+gcloud compute firewall-rules create jobetl-iap-ssh \
+  --network=jobetl-vpc \
+  --direction=INGRESS \
+  --action=ALLOW \
+  --rules=tcp:22 \
+  --source-ranges=35.235.240.0/20 \
+  --target-tags=jobetl
+
+# IAP also requires permissions on the operator, not just network access
+gcloud projects add-iam-policy-binding <PROJECT_ID> \
+  --member=user:you@example.com \
+  --role=roles/iap.tunnelResourceAccessor
+gcloud projects add-iam-policy-binding <PROJECT_ID> \
+  --member=user:you@example.com \
+  --role=roles/compute.osAdminLogin
+```
+
+> If you would rather not open 22 to `35.235.240.0/20`, skip IAP and rely on
+> direct IPv6 SSH. Do one of the two, not both by default.
 
 ## 4. First boot: swap, packages, Node, Docker
 
@@ -174,23 +198,38 @@ The second command failing is correct and intended.
 
 ## 5. Clone, configure, build
 
-GitHub has AAAA records, so `git fetch` works with no IPv4 at all. Use a
-read-only deploy key:
+**`github.com` has no AAAA record, so this host cannot clone or fetch from
+GitHub at all.** The pull-deploy model therefore needs a dual-stack git remote:
+
+1. In GitHub, enable the mirror workflow: create an empty repo on a dual-stack
+   host (Codeberg and GitLab both publish AAAA records), add a write deploy key
+   there, put the private key in the repository secret `MIRROR_SSH_KEY`, and set
+   the repository variable `MIRROR_REMOTE`, e.g.
+   `git@codeberg.org:dandrok/jobetl.git`.
+2. Every push to `master` now force-pushes the same SHAs there
+   (`.github/workflows/mirror.yml`). Because SHAs are preserved,
+   `.deploy-state` on the VM stays meaningful.
+
+Then clone **from the mirror**, with a read-only deploy key:
 
 ```bash
 ssh-keygen -t ed25519 -C jobetl-deploy -f ~/.ssh/jobetl_deploy -N ''
 cat ~/.ssh/jobetl_deploy.pub
-# → add it in GitHub: repo → Settings → Deploy keys → Add deploy key (read-only)
+# → add it on the mirror host as a read-only deploy key
 
 cat >> ~/.ssh/config <<'EOF'
-Host github.com
+Host codeberg.org
   IdentityFile ~/.ssh/jobetl_deploy
   IdentitiesOnly yes
 EOF
 
-git clone git@github.com:dandrok/jobetl.git ~/jobetl
+git clone git@codeberg.org:dandrok/jobetl.git ~/jobetl
 cd ~/jobetl
+git remote -v      # origin must be the mirror, not github.com
 ```
+
+If you would rather not run a mirror, the alternative is a public IPv4 on the
+VM ($3.65/month, step 3 without `--no-address`) — see the limitations table.
 
 Then `.env` (never committed — it holds `DASHBOARD_PASSWORD_HASH` and API keys):
 
@@ -202,19 +241,24 @@ npm ci
 # the digest contains '$'. Paste the printed line into .env.
 npm run hash:password
 
-# cv.md / cv-ai.md are gitignored (PII). Copy them from the old box.
-scp ubuntu@<ec2-ip>:~/jobetl/cv.md ~/jobetl/cv.md
-scp ubuntu@<ec2-ip>:~/jobetl/cv-ai.md ~/jobetl/cv-ai.md
-
 docker compose up -d          # postgres on 127.0.0.1:5432 only
 npm run db:migrate
 npm run build
 npm run build:ui
 npx pm2 start ecosystem.config.cjs --env production
+
+# survive a reboot: pm2's process list is not persistent by default
+npx pm2 startup systemd -u ubuntu --hp /home/ubuntu
+# → run the sudo command it prints, then:
+npx pm2 save
+systemctl is-enabled pm2-ubuntu    # enabled
 ```
 
 `ecosystem.config.cjs` runs `dist/cli.js serve`, not `tsx src/cli.ts serve`: the
 dev runner costs ~100 MB of extra RSS on a machine that has 1 GB.
+
+The `cv.md` / `cv-ai.md` files (gitignored, PII) are staged through your laptop
+in step 6 — this host cannot reach the old box, and the old box has no IPv6.
 
 ## 6. Copy the data from AWS
 
@@ -228,19 +272,25 @@ docker exec jobetl-postgres pg_dump -U jobetl_user -Fc jobetl \
 docker exec jobetl-postgres psql -U jobetl_user -d jobetl \
   -c 'select count(*) as jobs from jobs;'
 
-# --- on your laptop ---
+# --- on your laptop: pull from AWS (IPv4), push to GCP (IPv6) ---
 scp ubuntu@<ec2-ip>:~/jobetl-*.dump .
-scp jobetl-*.dump ubuntu@<gcp-ipv6>:~/
+scp ubuntu@<ec2-ip>:~/jobetl/cv.md .
+scp ubuntu@<ec2-ip>:~/jobetl/cv-ai.md .
+scp ubuntu@<ec2-ip>:~/jobetl/.env ./env.from-aws     # secrets: diff, never commit
+
+scp jobetl-*.dump cv.md cv-ai.md ubuntu@<gcp-ipv6>:~/
 
 # --- on the GCP box ---
+mv ~/cv.md ~/cv-ai.md ~/jobetl/
 docker exec -i jobetl-postgres pg_restore -U jobetl_user -d jobetl \
   --clean --if-exists --no-owner < ~/jobetl-*.dump
 docker exec jobetl-postgres psql -U jobetl_user -d jobetl \
   -c 'select count(*) as jobs from jobs;'   # must match the source count
-
-# also bring the Notion/Resend/Jina/DeepSeek keys across
-scp ubuntu@<ec2-ip>:~/jobetl/.env ~/jobetl/.env.aws   # diff, then paste into .env
 ```
+
+The GCP host has no IPv4 egress and the AWS box has no IPv6 address, so **every
+transfer from AWS goes through the laptop** — including the CV briefs and
+`.env`, which is why they are staged above rather than `scp`-ed host to host.
 
 `pg_restore --clean --if-exists` drops and recreates the migrated tables, which
 is safe on an empty database and makes the step re-runnable.
@@ -313,13 +363,19 @@ npx pm2 logs jobetl-api --lines 50
 
 ## 10. Backups
 
-The database now lives on a free-tier VM with no snapshot budget. Dump it
-nightly and move it off the host:
+The database now lives on a free-tier VM with no snapshot budget, so dump it
+nightly with `ops/backup-db.sh` and move the result off the host:
 
 ```bash
 # crontab
-15 3 * * * mkdir -p /home/ubuntu/backups && docker exec jobetl-postgres pg_dump -U jobetl_user -Fc jobetl | gzip > /home/ubuntu/backups/jobetl-$(date +\%F).dump.gz && find /home/ubuntu/backups -name 'jobetl-*.dump.gz' -mtime +14 -delete
+15 3 * * * /home/ubuntu/jobetl/ops/backup-db.sh >> /home/ubuntu/jobetl/logs/backup.log 2>&1
 ```
+
+The script refuses to publish an empty or corrupt archive, writes to a temp file
+and only then moves it into place, and runs 14-day retention **after** a
+successful publish. A failing `docker exec` therefore cannot shrink your backup
+set — the usual `pg_dump | gzip > f && find … -delete` one-liner can, because
+`gzip` exits 0 on empty input.
 
 Then copy the newest file offsite (Backblaze B2 / Cloudflare R2 free tier via
 `rclone`). An always-free VM has no durability guarantee and no SLA.
@@ -357,6 +413,7 @@ terminating the instance and releasing the address do.
 
 | Limitation | Consequence |
 |---|---|
+| **No IPv4 egress, and `github.com` has no AAAA record** | The host cannot clone or fetch from GitHub. Deployment requires a dual-stack mirror (Codeberg/GitLab via `.github/workflows/mirror.yml`) or a public IPv4. This is the main reason to reconsider the $0 target. |
 | No IPv4 egress at all | `nofluffjobs` is disabled in `src/core/config.ts` (it is the only source without AAAA). Re-enabling needs a public IPv4 ($3.65/mo), Cloud NAT (~$32/mo), or a WARP SOCKS5 proxy for that one fetcher. |
 | No public web | The dashboard is SSH-tunnel only. No phone access unless your phone has IPv6 and an SSH client. |
 | e2-micro (~0.25 vCPU sustained) | Builds take minutes. Swap is required; builds run on the host because Actions cannot ship artifacts to an IPv6-only box. |

@@ -22,4 +22,5 @@ jobs:
           echo "Push deploy is retired."
           echo "The GCP host is IPv6-only; hosted runners cannot SSH to it."
           echo "Deploys are pull-based: scripts/pull-deploy.sh on a 5-minute cron."
-          echo "See deployment.md."
+          echo "The host also cannot reach github.com (no AAAA), so it pulls from a"
+          echo "dual-stack mirror: see .github/workflows/mirror.yml and deployment.md."

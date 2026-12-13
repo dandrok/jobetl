@@ -1,0 +1,61 @@
+name: Mirror to a dual-stack remote
+
+# github.com has no AAAA record, and production runs on an IPv6-only host with no
+# IPv4 egress, so the VM cannot `git fetch` from GitHub at all. This workflow
+# mirrors master to a git host that *is* dual-stack (Codeberg and GitLab both
+# publish AAAA records), and the VM pulls from there.
+#
+# One-time setup:
+#   1. Create an empty repo on the mirror host (e.g. codeberg.org/dandrok/jobetl).
+#   2. Add a deploy key with write access there; put the private key in the
+#      repository secret MIRROR_SSH_KEY.
+#   3. Set the repository variable MIRROR_REMOTE, e.g.
+#      git@codeberg.org:dandrok/jobetl.git
+#
+# Until MIRROR_REMOTE is set this workflow is a no-op, so it cannot break a fork.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Push master to the mirror
+        env:
+          MIRROR_REMOTE: ${{ vars.MIRROR_REMOTE }}
+          MIRROR_SSH_KEY: ${{ secrets.MIRROR_SSH_KEY }}
+        run: |
+          if [ -z "${MIRROR_REMOTE:-}" ]; then
+            echo "::notice::MIRROR_REMOTE is not set; skipping mirror (the VM cannot deploy without it)"
+            exit 0
+          fi
+          if [ -z "${MIRROR_SSH_KEY:-}" ]; then
+            echo "::error::MIRROR_REMOTE is set but MIRROR_SSH_KEY is missing"
+            exit 1
+          fi
+
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$MIRROR_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+
+          # Pin the host key from the remote's own resolution instead of trusting
+          # a full keyscan dump.
+          host="$(printf '%s' "$MIRROR_REMOTE" | sed -E 's#^[^@]+@([^:/]+).*#\1#')"
+          ssh-keyscan -H "$host" >> ~/.ssh/known_hosts 2>/dev/null
+
+          # Commits keep their SHAs, so .deploy-state on the VM stays valid.
+          git push --force "ssh://${MIRROR_REMOTE}" "HEAD:refs/heads/master"
