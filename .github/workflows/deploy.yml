@@ -1,34 +1,25 @@
-name: Continuous Deployment
+name: Deploy (retired — pull-based now)
 
+# The push-over-SSH deploy is retired: production runs on an IPv6-only host and
+# GitHub-hosted runners have no IPv6 egress (actions/runner-images#668), so
+# `appleboy/ssh-action` cannot reach it.
+#
+# The VM pulls instead — see scripts/pull-deploy.sh and ops/crontab.example.
+# This workflow exists only so that anyone looking for the old pipeline finds
+# the explanation instead of a silent 404 in the Actions tab.
 on:
-  push:
-    branches:
-      - master
+  workflow_dispatch:
 
-concurrency:
-  group: cd-deployment
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
-  deploy:
+  retired:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Deploy to EC2 via SSH
-        uses: appleboy/ssh-action@029f5b4aeeeb58fdfe1410a5d17f967dacf36262
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USERNAME }}
-          key: ${{ secrets.EC2_SSH_KEY }}
-          port: 22
-          script: |
-            set -e
-            cd ~/jobetl
-            git fetch origin
-            git reset --hard origin/master
-            npm ci
-            npm run db:migrate
-            npm run build
-            npm run build:ui
-            # Reload PM2 application to apply code updates
-            npx pm2 reload ecosystem.config.cjs --env production || npx pm2 start ecosystem.config.cjs --env production
+      - name: Explain
+        run: |
+          echo "Push deploy is retired."
+          echo "The GCP host is IPv6-only; hosted runners cannot SSH to it."
+          echo "Deploys are pull-based: scripts/pull-deploy.sh on a 5-minute cron."
+          echo "See deployment.md."

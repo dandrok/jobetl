@@ -30,8 +30,12 @@ const softwareSources: SourceConfigMap = {
       withSalaryOnly: false
     }
   },
+  // Disabled: nofluffjobs.com is the only source without an AAAA record, and
+  // production runs on an IPv6-only host with no IPv4 egress (see
+  // deployment.md). Re-enable only where IPv4 egress exists — a public IPv4,
+  // Cloud NAT (~$32/mo), or a WARP SOCKS5 proxy for this fetcher alone.
   nofluffjobs: {
-    enabled: true,
+    enabled: false,
     baseUrl: "https://nofluffjobs.com",
     maxListings: 200,
     filters: {
@@ -105,8 +109,10 @@ const aiSources: SourceConfigMap = {
       withSalaryOnly: false
     }
   },
+  // Disabled for the same reason as the software profile: IPv4-only board on an
+  // IPv6-only host (see deployment.md).
   nofluffjobs: {
-    enabled: true,
+    enabled: false,
     baseUrl: "https://nofluffjobs.com",
     maxListings: 200,
     filters: {

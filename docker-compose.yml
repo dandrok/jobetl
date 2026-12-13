@@ -3,7 +3,10 @@ services:
     image: postgres:18
     container_name: jobetl-postgres
     ports:
-      - "5432:5432"
+      # Loopback only. On the production host there is no public IPv4 and no
+      # reason for anything outside this machine (or an SSH tunnel) to reach
+      # Postgres.
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-jobetl_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secure_password_here}

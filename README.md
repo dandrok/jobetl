@@ -20,7 +20,7 @@ The pipeline discovers listings from supported job boards, extracts full offer d
 - **Storage:** Containerized PostgreSQL managed with **Drizzle ORM**
 - **Dashboard:** Svelte 5 + Vite (behind an authenticated Node.js API with Argon2 verification)
 - **Alerts:** Resend Email API (consolidated multi-profile digests + scraper health telemetry)
-- **Automation:** GitHub Actions (CI & CD) + host-level cron scheduling
+- **Automation:** GitHub Actions (CI) + host-level cron (pull-deploy and scrape)
 
 ---
 
@@ -29,18 +29,22 @@ The pipeline discovers listings from supported job boards, extracts full offer d
 The pipeline uses a decoupled, four-tier architecture designed for speed, resilience, and minimal operating costs:
 
 ### 1. Discovery & Validation (Cheerio + Zod)
+
 - **Cheerio** downloads and parses HTML search result pages rapidly without the memory overhead of headless browsers.
 - **Zod** acts as a structural firewall (`JobListingSchema`). Job boards frequently alter DOM selectors; any missing field (title, company, URL) is trapped immediately and logged to the Telemetry monitor rather than propagating corrupted records into storage.
 
 ### 2. Deep Extraction (Jina Reader & Cheerio Fallback)
+
 - **Jina Reader API** (`https://r.jina.ai/`) acts as the primary extractor, resolving target pages, stripping navbars, modals, and tracking scripts, and returning clean Markdown.
 - **Cheerio Fallback:** If Jina Reader is rate-limited (HTTP 429), out of credits (HTTP 402), or unreachable, the pipeline automatically fetches raw HTML directly and strips markup locally. This ensures continuous, zero-cost operational resilience.
 
 ### 3. Intelligence & Scoring (DeepSeek V4)
+
 - **DeepSeek V4 Flash** evaluates extracted markdown descriptions against profile CV briefs (`cv.md`, `cv-ai.md`, ...).
 - DeepSeek provides high reasoning accuracy at minimal token cost, allowing high-throughput candidate evaluation without excessive API overhead.
 
 ### 4. Storage & State Management (PostgreSQL + Drizzle ORM)
+
 - **PostgreSQL** runs in a Docker container with persistent named volumes to maintain data across container lifecycles. Deduplication is handled at the application and schema layer by checking job URLs and source IDs against existing records, preventing duplicate processing across subsequent runs.
 - **Drizzle ORM** enforces compile-time TypeScript schema safety across queries and migrations, significantly reducing SQL type mismatches and syntax errors.
 
@@ -86,10 +90,12 @@ flowchart TD
 ## API Keys & Environment Variables
 
 Required for core pipeline execution:
+
 - `DEEPSEEK_API_KEY`: Authentication key for DeepSeek V4 matching.
 - `DATABASE_URL`: PostgreSQL connection string (must use loopback in local dev).
 
 Optional:
+
 - `JINA_API_KEY`: Bearer token for Jina Reader. If omitted or exhausted, the pipeline falls back to Jina's keyless tier and then to the local Cheerio extractor.
 - `RESEND_API_KEY`, `SENDER_EMAIL`, `RECIPIENT_EMAIL`: When configured, dispatches a consolidated HTML digest across all enabled profiles. Features daily heartbeat delivery (even on 0 matches) with an embedded Scraper Health Monitor widget.
 - `NOTION_TOKEN`, `NOTION_DATABASE_ID`: Required only if using Notion bi-directional synchronization.
@@ -149,11 +155,13 @@ stays inside the same range. Bump them together, not one at a time.
 ## Quick Setup
 
 1. Install dependencies:
+
    ```bash
    npm install
    ```
 
 2. Provision environment configuration and CV briefs:
+
    ```bash
    cp .env.example .env
    cp cv.example.md cv.md
@@ -164,6 +172,7 @@ stays inside the same range. Bump them together, not one at a time.
    > Candidate brief files (`cv.md`, `cv-ai.md`) contain personal PII and are strictly excluded via `.gitignore`. When deploying to production servers, manually provision these files via secure transport (`scp`), or ensure unprovisioned profiles have `enabled: false` in [`src/core/config.ts`](src/core/config.ts) to prevent `ENOENT` pipeline halts.
 
 3. Configure `.env` with strong credentials. Never reuse default passwords:
+
    ```env
    # Bind strictly to 127.0.0.1 to avoid exposing the database across external interfaces
    DATABASE_URL=postgres://jobetl_user:<your_strong_password>@127.0.0.1:5432/jobetl
@@ -182,13 +191,17 @@ stays inside the same range. Bump them together, not one at a time.
 ## Execution Commands
 
 ### Scraper Health Smoke Testing
+
 Execute non-destructive HTTP and DOM parsing validation across all configured job boards without LLM scoring or database mutations:
+
 ```bash
 npm run check:sources
 ```
 
 ### Full Ingestion Pipeline
+
 Run all enabled profiles sequentially (`software` is enabled by default; `ai` executes only when `ai.enabled` is toggled to `true` in configuration):
+
 ```bash
 npm run dev
 ```
@@ -204,6 +217,7 @@ additionally filter on Europe eligibility (`src/scrapers/location.ts`); set
 `polandOnly: false` in a source's filters to switch that gate off.
 
 Target a specific profile and/or source adapter:
+
 ```bash
 npm run dev -- --profile software
 npm run dev -- --profile software --source justjoinit
@@ -211,17 +225,21 @@ npm run dev -- --source nofluffjobs
 ```
 
 Review top matches directly in the terminal:
+
 ```bash
 npm run report
 ```
 
 ### Web Dashboard
-The dashboard provides interactive metrics (*Total Evaluated*, *Matched*, *Applied*, *Not Interested*, *Average Score*), status segment filtering, and a drawer view for offer inspection.
+
+The dashboard provides interactive metrics (_Total Evaluated_, _Matched_, _Applied_, _Not Interested_, _Average Score_), status segment filtering, and a drawer view for offer inspection.
 
 1. Generate the Argon2 password hash:
+
    ```bash
    npm run hash:password
    ```
+
    Save the resulting string into `DASHBOARD_PASSWORD_HASH` in `.env`. The API server refuses to boot if this hash is missing.
 
 2. Launch API backend and Vite UI concurrently:
@@ -230,6 +248,7 @@ The dashboard provides interactive metrics (*Total Evaluated*, *Matched*, *Appli
    ```
 
 Optional Notion synchronization:
+
 ```bash
 npm run import:notion
 npm run sync:notion
@@ -239,18 +258,19 @@ npm run sync:notion
 
 ## Production Deployment & Operational Security
 
-In production, JobETL is deployed on a Linux cloud instance (e.g. AWS EC2) with automated CI/CD:
+Production runs on a **Google Cloud Always Free `e2-micro`** (IPv6-only, no external IPv4) with **no public web exposure**. The full runbook, including the exact `gcloud` commands and the AWS teardown, is [`deployment.md`](deployment.md).
 
-- **Hosting & Isolation:** Ubuntu Linux. The Node.js application binds strictly to loopback (`127.0.0.1:3001`) and is supervised by **PM2** (`ecosystem.config.cjs`).
-- **TLS & Reverse Proxy:** Nginx terminates TLS, enforces HTTP security headers (HSTS, CSP, X-Frame-Options DENY), serves static bundles (`ui/dist`), and proxies `/api/*` to Node.js with IP-based rate limiting on `/api/login`.
-- **Database Security:** PostgreSQL runs in Docker. Port 5432 must never be bound to `0.0.0.0` or opened in cloud security groups.
-- **Scheduling (Cron):** Executed twice daily at 11:00 and 19:00 host local time via `crontab`. Output logs are captured in `logs/crawler.log`:
+- **Hosting & Isolation:** Ubuntu Linux, 1 GB RAM + 2 GB swap. Node binds strictly to loopback (`127.0.0.1:3001`) and is supervised by **PM2** (`ecosystem.config.cjs`), running the compiled `dist/cli.js serve` rather than `tsx`.
+- **No public listener:** Nginx listens on `127.0.0.1:8080` only and is reached through an SSH tunnel. There is no certificate, no public DNS record and no open 80/443 — SSH encrypts the hop, and the loopback vhost lives in `ops/nginx/jobetl-loopback.conf`.
+- **Database Security:** PostgreSQL runs in Docker bound to `127.0.0.1:5432`. It is never exposed; inspect it with `ssh -N -L 5433:127.0.0.1:5432` plus `npm run db:studio`.
+- **Scheduling (Cron):** Two entries, both holding the same `flock` so they never overlap — see `ops/crontab.example`:
   ```text
-  0 11,19 * * * . $HOME/.bashrc && cd /home/ubuntu/jobetl && npm run dev >> /home/ubuntu/jobetl/logs/crawler.log 2>&1
+  */5 * * * *  scripts/pull-deploy.sh                     # pull-deploy: no-op unless origin/master moved
+  0 11,19 * * *  node dist/cli.js scrape                  # compiled bundle, not tsx/npm run dev
   ```
-  **Log Rotation:** Configure `/etc/logrotate.d/jobetl` to prevent disk exhaustion:
+  Output lands in `logs/crawler.log` and `logs/deploy.log`; rotate with `/etc/logrotate.d/jobetl` to prevent disk exhaustion:
   ```text
-  /home/ubuntu/jobetl/logs/crawler.log {
+  /home/ubuntu/jobetl/logs/*.log {
       daily
       rotate 7
       compress
@@ -260,7 +280,8 @@ In production, JobETL is deployed on a Linux cloud instance (e.g. AWS EC2) with 
       copytruncate
   }
   ```
-- **Continuous Deployment:** Managed via [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml). Pushes to `master` trigger SSH deployment, run migrations, compile UI/backend bundles, and execute zero-downtime PM2 reloads. Detailed infrastructure hardening is documented in [`deployment.md`](deployment.md).
+- **Continuous Deployment:** Pull-based. GitHub-hosted runners have no IPv6 egress, so the push-over-SSH workflow is retired (it remains as a `workflow_dispatch` stub that explains why). `scripts/pull-deploy.sh` fetches `origin/master`, reinstalls only when `package-lock.json` changed, runs migrations, rebuilds `dist/` and `ui/dist/`, and reloads PM2.
+- **IPv4-only sources:** `nofluffjobs` is disabled in `src/core/config.ts` because the host has no IPv4 egress at all. Every other dependency (seven boards, Jina, DeepSeek, Resend, Notion, GitHub, npm, Docker Hub) is reachable over IPv6.
 
 ---
 
@@ -273,6 +294,7 @@ npm run check
 ```
 
 This single command atomically runs:
+
 - Prettier code style validation (`npm run format:check`)
 - ESLint static analysis (`npm run lint`)
 - TypeScript production build (`npm run build`)
