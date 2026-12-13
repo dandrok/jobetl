@@ -205,7 +205,9 @@ GitHub at all.** The pull-deploy model therefore needs a dual-stack git remote:
    host (Codeberg and GitLab both publish AAAA records), add a write deploy key
    there, put the private key in the repository secret `MIRROR_SSH_KEY`, and set
    the repository variable `MIRROR_REMOTE`, e.g.
-   `git@codeberg.org:dandrok/jobetl.git`.
+   `git@codeberg.org:dandrok/jobetl.git`. Optionally set `MIRROR_HOST_KEY` to a
+   pinned `known_hosts` line — otherwise the workflow scans the host key at run
+   time and fails if the scan returns nothing.
 2. Every push to `master` now force-pushes the same SHAs there
    (`.github/workflows/mirror.yml`). Because SHAs are preserved,
    `.deploy-state` on the VM stays meaningful.
