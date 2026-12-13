@@ -269,6 +269,11 @@ npm ci --no-audit --no-fund
 # Argon2id digest for the dashboard login. Single quotes are required in .env:
 # the digest contains '$'. Paste the printed line into .env.
 npm run hash:password
+
+# Check a candidate against the digest in .env WITHOUT changing it — this is how
+# you confirm the password you think you set is the one the server accepts.
+# (Argon2id is one-way; this verifies, it cannot recover.)
+npm run verify:password
 ```
 
 **Fill in `.env` before `docker compose up`, not after.** The Postgres volume
