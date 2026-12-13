@@ -318,7 +318,7 @@ nightly and move it off the host:
 
 ```bash
 # crontab
-15 3 * * * docker exec jobetl-postgres pg_dump -U jobetl_user -Fc jobetl | gzip > /home/ubuntu/backups/jobetl-$(date +\%F).dump.gz && find /home/ubuntu/backups -name 'jobetl-*.dump.gz' -mtime +14 -delete
+15 3 * * * mkdir -p /home/ubuntu/backups && docker exec jobetl-postgres pg_dump -U jobetl_user -Fc jobetl | gzip > /home/ubuntu/backups/jobetl-$(date +\%F).dump.gz && find /home/ubuntu/backups -name 'jobetl-*.dump.gz' -mtime +14 -delete
 ```
 
 Then copy the newest file offsite (Backblaze B2 / Cloudflare R2 free tier via

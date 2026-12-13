@@ -20,7 +20,20 @@
 
 set -euo pipefail
 
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Bash re-reads a script from its file offset as it executes, so a
+# `git reset --hard` that replaces this file mid-run can make bash execute
+# garbage. Re-exec from a private copy before touching the working tree, and
+# carry the repo path across because BASH_SOURCE then points at the copy.
+if [ "${JOBETL_PULL_DEPLOY_REEXEC:-}" != "1" ]; then
+    REPO_DIR_FROM_SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    private_copy="$(mktemp /tmp/jobetl-pull-deploy.XXXXXX.sh)"
+    cp "${BASH_SOURCE[0]}" "$private_copy"
+    chmod +x "$private_copy"
+    JOBETL_PULL_DEPLOY_REEXEC=1 JOBETL_REPO_DIR="$REPO_DIR_FROM_SOURCE" \
+        exec "$private_copy" "$@"
+fi
+
+REPO_DIR="${JOBETL_REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO_DIR"
 
 BRANCH="${DEPLOY_BRANCH:-master}"
