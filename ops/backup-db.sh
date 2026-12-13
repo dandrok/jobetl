@@ -19,8 +19,19 @@ set -euo pipefail
 
 BACKUP_DIR="${BACKUP_DIR:-/home/ubuntu/backups}"
 CONTAINER="${CONTAINER:-jobetl-postgres}"
-DB_USER="${POSTGRES_USER:-jobetl_user}"
-DB_NAME="${POSTGRES_DB:-jobetl}"
+
+# Take the credentials from the running container, not from shell defaults:
+# compose bakes POSTGRES_USER/POSTGRES_DB on first init, so a .env override
+# creates that role and database, and a hardcoded jobetl_user would make every
+# scheduled dump fail. Explicit POSTGRES_USER/POSTGRES_DB still win.
+container_env() {
+    docker exec "$CONTAINER" printenv "$1" 2>/dev/null || true
+}
+
+DB_USER="${POSTGRES_USER:-$(container_env POSTGRES_USER)}"
+DB_NAME="${POSTGRES_DB:-$(container_env POSTGRES_DB)}"
+DB_USER="${DB_USER:-jobetl_user}"
+DB_NAME="${DB_NAME:-jobetl}"
 KEEP_DAYS="${KEEP_DAYS:-14}"
 
 mkdir -p "$BACKUP_DIR"
@@ -39,14 +50,18 @@ docker exec "$CONTAINER" pg_dump -U "$DB_USER" -Fc -Z 9 "$DB_NAME" > "$tmp"
 
 # An empty or truncated archive must never be published. Validation runs *inside*
 # the container: the host installs Docker only, so there is no pg_restore binary
-# here. `--list` reads the archive's own table of contents, which a wrapper
-# checksum cannot.
+# here. `--list` only reads the table of contents, so it cannot see damaged or
+# truncated table data — decode the whole archive instead (2.4 MB here).
 if [ ! -s "$tmp" ]; then
     echo "refusing to publish an empty dump" >&2
     exit 1
 fi
 if ! docker exec -i "$CONTAINER" pg_restore --list < "$tmp" >/dev/null 2>&1; then
-    echo "refusing to publish a corrupt archive (pg_restore --list failed)" >&2
+    echo "refusing to publish a corrupt archive (table of contents unreadable)" >&2
+    exit 1
+fi
+if ! docker exec -i "$CONTAINER" pg_restore --file=/dev/null < "$tmp" >/dev/null 2>&1; then
+    echo "refusing to publish a corrupt archive (data decode failed)" >&2
     exit 1
 fi
 

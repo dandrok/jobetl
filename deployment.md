@@ -328,22 +328,29 @@ in step 6 — this host cannot reach the old box, and the old box has no IPv6.
 There is no direct IPv6 route between the two hosts, so stage the dump through
 your laptop.
 
-**Freeze AWS writes first.** The GCP scrape has not started yet, but the AWS
-crontab still runs twice a day; anything written between this dump and the AWS
-stop in section 11 is never copied and is lost on termination:
+**Freeze AWS writes first.** Anything written after this snapshot and before the
+AWS stop in section 11 is never copied and is lost on termination. Removing the
+cron entry does not stop a scrape that is already running, and the dashboard can
+still accept status changes, so all three steps are required:
 
 ```bash
-# --- on the AWS box: stop the scrape before dumping ---
+# --- on the AWS box: make it read-only before dumping ---
+crontab -l > ~/aws-crontab.bak              # keep this: rollback needs it back
 crontab -l | grep -v 'cli.js scrape' | crontab -
-npx pm2 stop jobetl-api 2>/dev/null || true   # optional: closes the dashboard
+npx pm2 stop jobetl-api                     # closes the dashboard, stops status writes
+
+# a scrape may already be mid-flight; wait for it rather than racing it
+while pgrep -f 'cli.js scrape' >/dev/null; do
+  echo "waiting for an in-flight scrape to finish"; sleep 10
+done
 ```
 
 ```bash
-# --- on the AWS box ---
+# --- on the AWS box: snapshot ---
 docker exec jobetl-postgres pg_dump -U jobetl_user -Fc jobetl \
   > ~/jobetl-$(date +%F).dump
 docker exec jobetl-postgres psql -U jobetl_user -d jobetl \
-  -c 'select count(*) as jobs from jobs;'
+  -c 'select count(*) as jobs from jobs;'   # record this number
 
 # --- on your laptop: pull from AWS (IPv4), push to GCP (IPv6) ---
 scp ubuntu@<ec2-ip>:~/jobetl-*.dump .
@@ -365,9 +372,19 @@ echo "restoring $dump"
 
 docker exec -i jobetl-postgres pg_restore -U jobetl_user -d jobetl \
   --clean --if-exists --no-owner < "$dump"
+
+# The AWS dump carries AWS's schema. If this checkout is newer, that is a
+# downgrade: --clean replaced the already-migrated tables with older ones. Always
+# migrate after restoring, before any traffic.
+npm run db:migrate
+
 docker exec jobetl-postgres psql -U jobetl_user -d jobetl \
-  -c 'select count(*) as jobs from jobs;'   # must match the source count
+  -c 'select count(*) as jobs from jobs;'   # must equal the number from AWS
 ```
+
+**Keep the GCP scrape cron disabled until section 11 passes.** If GCP starts
+scraping now, the counts diverge and a later re-restore would overwrite the new
+rows.
 
 The GCP host has no IPv4 egress and the AWS box has no IPv6 address, so **every
 transfer from AWS goes through the laptop** — including the CV briefs and
@@ -428,13 +445,18 @@ crontab -e      # paste the contents of ops/crontab.example
 Two entries:
 
 - `*/5 * * * * scripts/pull-deploy.sh` — fetches `origin/master`, exits silently
-  when nothing moved, otherwise `git reset --hard`, `npm ci` *only if*
-  `package-lock.json` changed, migrations, build, `pm2 reload`.
+  when nothing moved, otherwise `git reset --hard`, `npm ci` **only when the
+  installed lockfile hash differs** from the target, migrations, build, then a
+  readiness check before the revision is recorded.
 - `0 11,19 * * * ... node dist/cli.js scrape` — the compiled bundle, not
   `tsx`/`npm run dev`, holding the same `flock` as the deploy so a rebuild can
   never swap source mid-run.
 
-Verify both:
+**Install only the deploy line now.** Add the scrape line at cutover
+(section 11b): until the data restore is verified, a GCP scrape makes the counts
+diverge and would be overwritten by any re-restore.
+
+Verify the deploy line:
 
 ```bash
 tail -f ~/jobetl/logs/deploy.log
@@ -461,27 +483,62 @@ set — the usual `pg_dump | gzip > f && find … -delete` one-liner can, becaus
 Then copy the newest file offsite (Backblaze B2 / Cloudflare R2 free tier via
 `rclone`). An always-free VM has no durability guarantee and no SLA.
 
-## 11. Verify, then retire AWS
+## 11. Cut over, verify, then retire AWS
 
-Checklist before you touch AWS:
+The GCP scrape cron is still disabled (section 6 told you to keep it off). This is
+the only point where GCP may start writing, and it happens **after** the restore
+is verified — so a re-restore can never overwrite new GCP rows.
 
-- [ ] `scrape` ran twice from cron: `grep -c "matches" ~/jobetl/logs/crawler.log`
-- [ ] Email digest arrived (Resend works over IPv6)
+### 11a. Verify before GCP writes anything
+
+- [ ] `count(*)` equals the number you recorded on AWS in section 6
+- [ ] `npm run db:migrate` ran after the restore and reported no errors
 - [ ] Dashboard loads over the tunnel and login works
-- [ ] `count(*)` matches the old box
-- [ ] `pm2 status` shows `jobetl-api` online after a `pm2 restart`
-- [ ] `pull-deploy.sh` picks up a new commit on master
-- [ ] no `nofluffjobs` errors in the log (it is disabled, so it should be
-      absent entirely)
+- [ ] `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3001/api/jobs` → `401`
+- [ ] `npx pm2 status` → `jobetl-api` **online**
+- [ ] `pull-deploy.sh` picks up a commit: push a trivial commit, watch
+      `~/jobetl/logs/deploy.log`, confirm `.deploy-state` advances
+- [ ] no `nofluffjobs` entries in the log (it is disabled — it should be absent)
 
-Run it like this for **3–5 days** before deleting anything. If anything was
-written on AWS after the step-6 dump (a manual scrape, a status change), repeat
-the dump and restore first — the restore steps are re-runnable by design.
+### 11b. Enable GCP scraping, then run it twice
+
+```bash
+crontab -e     # add the scrape line from ops/crontab.example
+# or run one immediately, serially with any deploy:
+cd ~/jobetl && flock -w 3600 .deploy.lock node dist/cli.js scrape
+```
+
+- [ ] two runs completed: `grep -c "matches" ~/jobetl/logs/crawler.log`
+- [ ] email digest arrived (Resend works over IPv6)
+- [ ] `count(*)` is **greater than or equal to** the AWS figure. It will not be
+      equal once GCP has scraped, and that is correct: only jobs GCP has never
+      seen are added, and the count also changes as listings expire upstream.
+
+### 11c. Re-restore, only if AWS accepted writes after the dump
+
+If a scrape or a dashboard edit landed on AWS after section 6 (you will know
+because you skipped the freeze, or the count moved), the clean sequence is: stop
+GCP writes, re-dump AWS, restore, migrate, verify. **`--clean` replaces the
+tables, so anything GCP wrote in the meantime is destroyed** — do this before
+11b, or accept the loss:
+
+```bash
+# on GCP: stop writes first
+crontab -l | grep -v 'cli.js scrape' | crontab -
+npx pm2 stop jobetl-api
+# then repeat section 6's dump -> scp -> pg_restore -> db:migrate, and re-enable
+crontab -e && npx pm2 start ecosystem.config.cjs --env production
+```
+
+### 11d. Retire AWS
+
+Run the verified setup for **3–5 days** before deleting anything.
 
 ```bash
 # --- AWS teardown, in this order ---
 aws ec2 stop-instances --instance-ids <id>          # keep as a fallback for a few days
-aws ec2 create-snapshot --volume-id <vol-id> --description "jobetl pre-GCP"  # then verify it exists
+aws ec2 create-snapshot --volume-id <vol-id> --description "jobetl pre-GCP"
+aws ec2 describe-snapshots --snapshot-ids <snap-id> --query 'Snapshots[0].State'
 aws ec2 terminate-instances --instance-ids <id>
 # release the Elastic IP: this is what stops the $3.65/mo charge
 aws ec2 release-address --allocation-id <alloc-id>
@@ -491,6 +548,36 @@ aws ec2 describe-volumes --filters Name=status,Values=available
 
 Stopping an instance does **not** stop storage or Elastic IP billing; only
 terminating the instance and releasing the address do.
+
+### 11e. Rollback
+
+The AWS box is stopped, its scrape cron is removed, and its API is stopped. All
+three must be restored, and the data policy is one-way unless you dump GCP first:
+
+```bash
+# --- rollback ---
+aws ec2 start-instances --instance-ids <id>
+
+# on the AWS box: put the cron back (saved in section 6) and start the API
+crontab ~/aws-crontab.bak
+npx pm2 start ecosystem.config.cjs --env production
+```
+
+**Any status change or scrape made on GCP during validation is lost on rollback**
+— it only exists in the GCP database. If you need it, dump GCP first and restore
+it into AWS before switching over:
+
+```bash
+# on GCP
+docker exec jobetl-postgres pg_dump -U jobetl_user -Fc jobetl > ~/gcp-rollback.dump
+# laptop: scp it across, then on AWS
+docker exec -i jobetl-postgres pg_restore -U jobetl_user -d jobetl \
+  --clean --if-exists --no-owner < ~/gcp-rollback.dump
+```
+
+Decide before you start: while validating, treat **GCP as the only place you
+touch statuses**, so a rollback costs you nothing. Scraped jobs can always be
+re-fetched; a manual `applied` flag cannot.
 
 ## Known limitations of this setup
 

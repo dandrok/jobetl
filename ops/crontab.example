@@ -17,4 +17,8 @@ PATH=/usr/local/bin:/usr/bin:/bin
 # ~100 MB of extra RSS, which matters on a 1 GB e2-micro.
 # `node dist/cli.js scrape` also implies the tree must be built; pull-deploy
 # guarantees that on every commit.
+#
+# ENABLE THIS ONLY AT CUTOVER (deployment.md section 11b). Until the data
+# restore is verified, a GCP scrape makes the counts diverge and any re-restore
+# would overwrite its rows.
 0 11,19 * * * cd /home/ubuntu/jobetl && flock -w 3600 .deploy.lock node dist/cli.js scrape >> /home/ubuntu/jobetl/logs/crawler.log 2>&1

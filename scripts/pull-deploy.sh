@@ -107,7 +107,19 @@ if [ "$WANT_LOCK" != "$HAVE_LOCK" ] || [ ! -d node_modules ]; then
     # reinstall next tick instead of being trusted as complete.
     rm -f "$DEPS_FILE"
     log "dependencies out of date (lock ${HAVE_LOCK:0:7} -> ${WANT_LOCK:0:7}): npm ci"
-    npm ci --no-audit --no-fund
+
+    # npm ci deletes node_modules before installing. If it fails, the scrape cron
+    # would have no dependency tree and every scheduled run would die at import,
+    # long after this script gave up. Keep the previous tree and put it back.
+    rm -rf node_modules.prev
+    [ -d node_modules ] && cp -a node_modules node_modules.prev
+    if ! npm ci --no-audit --no-fund; then
+        log "npm ci failed; restoring the previous node_modules"
+        rm -rf node_modules
+        [ -d node_modules.prev ] && mv node_modules.prev node_modules
+        exit 1
+    fi
+    rm -rf node_modules.prev
     printf '%s\n' "$WANT_LOCK" > "$DEPS_FILE"
 else
     log "dependencies already match ${WANT_LOCK:0:7}: skipping npm ci"
@@ -153,25 +165,43 @@ npx pm2 startOrReload ecosystem.config.cjs --env production 9>&-
 
 # Readiness gate. Without it a process that dies on startup (EADDRINUSE, a bad
 # import, missing env) would still be recorded as a good deploy and never
-# retried. /api/jobs is 401 without a session — any HTTP status proves the
-# listener is up, which is exactly what this needs to know.
+# retried.
+#
+# Two conditions, because neither alone is enough: pm2 must report the app
+# online, and the port must answer. The port probe alone can be satisfied by a
+# stale process that still holds 3001 while the *new* one died with EADDRINUSE.
 API_PROBE_URL="${API_PROBE_URL:-http://127.0.0.1:3001/api/jobs}"
 log "waiting for the API to accept connections"
 api_up=false
 for _ in $(seq 1 20); do
+    status="$(npx pm2 jlist 2>/dev/null 9>&- | node -e '
+        let raw = "";
+        process.stdin.on("data", (c) => (raw += c)).on("end", () => {
+          try {
+            const app = JSON.parse(raw).find((p) => p.name === "jobetl-api");
+            process.stdout.write(app ? String(app.pm2_env.status) : "missing");
+          } catch {
+            process.stdout.write("unknown");
+          }
+        });
+    ' 2>/dev/null || echo unknown)"
+
     code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$API_PROBE_URL" 2>/dev/null || true)"
+
     case "$code" in
         200|401|403)
-            api_up=true
-            break
+            if [ "$status" = "online" ]; then
+                api_up=true
+                break
+            fi
             ;;
     esac
     sleep 1
 done
 
 if [ "$api_up" != true ]; then
-    log "the API did not answer within 20s (last status: ${code:-none}); not recording this revision"
-    npx pm2 logs jobetl-api --lines 20 --nostream 2>/dev/null || true
+    log "the API did not come up within 20s (pm2 status: ${status:-unknown}, last HTTP: ${code:-none}); not recording this revision"
+    npx pm2 logs jobetl-api --lines 20 --nostream 2>/dev/null 9>&- || true
     exit 1
 fi
 

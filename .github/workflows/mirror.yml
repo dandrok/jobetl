@@ -59,20 +59,18 @@ jobs:
           printf '%s\n' "$MIRROR_SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
 
-          # Pin the host key. StrictHostKeyChecking means a silent empty scan is
-          # a hard failure instead of an in-band trust decision; prefer a pinned
-          # known_hosts line in MIRROR_HOST_KEY once you have one.
-          host="$(printf '%s' "$MIRROR_REMOTE" | sed -E 's#^[^@]+@([^:/]+).*#\1#')"
-          if [ -n "${MIRROR_HOST_KEY:-}" ]; then
-            printf '%s\n' "$MIRROR_HOST_KEY" >> ~/.ssh/known_hosts
-          else
-            scanned="$(ssh-keyscan -H "$host" 2>/dev/null)"
-            if [ -z "$scanned" ]; then
-              echo "::error::ssh-keyscan returned nothing for $host"
-              exit 1
-            fi
-            printf '%s\n' "$scanned" >> ~/.ssh/known_hosts
+          # A pinned host key is required. `ssh-keyscan` retrieves the key from
+          # the same connection it is meant to authenticate, so an on-path
+          # attacker can present its own key and receive the push;
+          # StrictHostKeyChecking=yes would then happily accept it.
+          if [ -z "${MIRROR_HOST_KEY:-}" ]; then
+            echo "::error::MIRROR_HOST_KEY is not set. Provide a full known_hosts line"
+            echo "for the mirror host, verified out of band (e.g. from a machine where"
+            echo "you have already cloned it over SSH, then copy that line from"
+            echo "~/.ssh/known_hosts)."
+            exit 1
           fi
+          printf '%s\n' "$MIRROR_HOST_KEY" >> ~/.ssh/known_hosts
           git config --global core.sshCommand "ssh -o StrictHostKeyChecking=yes"
 
           # scp-style (git@host:path) is what git accepts natively; prefixing
