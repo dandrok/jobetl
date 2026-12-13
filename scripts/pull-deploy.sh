@@ -4,16 +4,18 @@
 #
 # GitHub-hosted runners have no IPv6 egress (actions/runner-images#668), so an
 # IPv6-only VM cannot accept `appleboy/ssh-action`. Instead the VM pulls:
-# this script is run from cron, does nothing unless origin/<branch> moved, and
-# then rebuilds and reloads the API.
+# this script is run from cron, does nothing unless there is something new to
+# deploy, and then rebuilds and reloads the API.
 #
 # Design notes:
 #   - One lock, shared with the scrape cron, so `git reset --hard` never swaps
 #     source underneath a running pipeline run. The fd is closed before pm2 so a
 #     long-lived daemon cannot inherit and hold it.
 #   - Revisions are tracked by what actually succeeded: `.deploy-state` holds the
-#     last deployed revision, `.deps-state` the installed lockfile hash. Both are
-#     written only after the step they describe succeeded, so a failure retries.
+#     last deployed revision, `.deps-state` the installed lockfile hash.
+#   - `dist/`, `ui/dist/` and `node_modules/` are rolled back together. A bundle
+#     from revision A running against dependencies from B is how you get an
+#     unattended cron that dies at import.
 #   - Builds happen on the host because Actions cannot ship an artifact here.
 #     That needs swap: see deployment.md.
 #
@@ -70,6 +72,27 @@ on_error() {
 }
 trap on_error ERR
 
+# Restore the triple a running bundle depends on. Called on any failure after
+# the new artifacts were produced, so a half-applied deploy cannot leave the
+# cron running code A against dependencies B.
+rollback_artifacts() {
+    if [ -d dist.prev ]; then
+        rm -rf dist
+        mv dist.prev dist
+    fi
+    if [ -d ui/dist.prev ]; then
+        rm -rf ui/dist
+        mv ui/dist.prev ui/dist
+    fi
+    if [ -d node_modules.prev ]; then
+        rm -rf node_modules
+        mv node_modules.prev node_modules
+        # The restored tree belongs to the previous lockfile, so forget the
+        # marker: the next tick reinstalls unless the target matches again.
+        rm -f "$DEPS_FILE"
+    fi
+}
+
 # Wait for any in-flight scrape instead of failing the tick; a deploy that
 # retries in five minutes is better than a half-applied tree.
 exec 9>"$LOCK_FILE"
@@ -80,17 +103,27 @@ fi
 
 git fetch --quiet origin "$BRANCH"
 REMOTE_REV="$(git rev-parse "origin/${BRANCH}")"
+WANT_LOCK="$(git rev-parse "${REMOTE_REV}:package-lock.json" 2>/dev/null || echo none)"
 
 # Compare against the last *successfully deployed* revision, not HEAD. After a
 # failed build HEAD already equals origin/master, so keying off HEAD would make
 # every later tick — and the manual re-run the error handler asks for — exit
 # immediately and never retry the broken deploy.
 #
-# HEAD is also checked: a rollback of origin/master to the last good revision
-# must still repair a tree left at the bad one.
+# HEAD is checked too, so a rollback of origin/master to the last good revision
+# still repairs a tree left at the bad one. Dependency state is checked as well:
+# an interrupted install can leave all three revisions equal while node_modules
+# is half-written, and the fast path would then hide it forever.
 LAST_GOOD="$(cat "$STATE_FILE" 2>/dev/null || true)"
 CURRENT_REV="$(git rev-parse HEAD)"
-if [ "$REMOTE_REV" = "$LAST_GOOD" ] && [ "$CURRENT_REV" = "$LAST_GOOD" ]; then
+INSTALLED_LOCK="$(cat "$DEPS_FILE" 2>/dev/null || true)"
+
+deps_ready=false
+if [ -d node_modules ] && [ "$INSTALLED_LOCK" = "$WANT_LOCK" ]; then
+    deps_ready=true
+fi
+
+if [ "$REMOTE_REV" = "$LAST_GOOD" ] && [ "$CURRENT_REV" = "$LAST_GOOD" ] && [ "$deps_ready" = true ]; then
     exit 0
 fi
 
@@ -98,33 +131,22 @@ BASE_REV="${LAST_GOOD:-$CURRENT_REV}"
 COMMITS_AHEAD="$(git rev-list --count "${BASE_REV}..${REMOTE_REV}" 2>/dev/null || echo '?')"
 log "deploying ${BASE_REV:0:7} -> ${REMOTE_REV:0:7} (${COMMITS_AHEAD} commit(s))"
 
-# Decide whether to reinstall by comparing the *installed* lockfile hash with the
-# target's, not by diffing two commits. npm ci wipes node_modules, so an
-# interrupted install leaves a tree that no commit comparison can detect; the
-# marker is removed before installing and written only after npm ci succeeds.
-WANT_LOCK="$(git rev-parse "${REMOTE_REV}:package-lock.json" 2>/dev/null || echo none)"
-HAVE_LOCK="$(cat "$DEPS_FILE" 2>/dev/null || true)"
-
 git reset --hard "$REMOTE_REV"
 
-if [ "$WANT_LOCK" != "$HAVE_LOCK" ] || [ ! -d node_modules ]; then
-    # Clear the marker before installing: an interrupted npm ci then forces a
-    # reinstall next tick instead of being trusted as complete.
+if [ "$WANT_LOCK" != "$INSTALLED_LOCK" ] || [ ! -d node_modules ]; then
+    # Create the recovery copy only when there is not one already: a previous
+    # attempt may have been interrupted, and its copy is the only complete tree.
+    if [ ! -d node_modules.prev ] && [ -d node_modules ]; then
+        cp -a node_modules node_modules.prev
+    fi
+    # Clear the marker before installing so an interruption forces a reinstall.
     rm -f "$DEPS_FILE"
-    log "dependencies out of date (lock ${HAVE_LOCK:0:7} -> ${WANT_LOCK:0:7}): npm ci"
-
-    # npm ci deletes node_modules before installing. If it fails, the scrape cron
-    # would have no dependency tree and every scheduled run would die at import,
-    # long after this script gave up. Keep the previous tree and put it back.
-    rm -rf node_modules.prev
-    [ -d node_modules ] && cp -a node_modules node_modules.prev
+    log "dependencies out of date (lock ${INSTALLED_LOCK:0:7} -> ${WANT_LOCK:0:7}): npm ci"
     if ! npm ci --no-audit --no-fund; then
         log "npm ci failed; restoring the previous node_modules"
-        rm -rf node_modules
-        [ -d node_modules.prev ] && mv node_modules.prev node_modules
+        rollback_artifacts
         exit 1
     fi
-    rm -rf node_modules.prev
     printf '%s\n' "$WANT_LOCK" > "$DEPS_FILE"
 else
     log "dependencies already match ${WANT_LOCK:0:7}: skipping npm ci"
@@ -135,28 +157,23 @@ npm run db:migrate
 
 # tsup --clean and vite build both empty their output directory before compiling,
 # so a failed build would leave the host with no bundle at all — and the scrape
-# cron would then fail until the next successful deploy. Keep the previous
-# output and put it back if either build fails.
+# cron would then fail until the next successful deploy.
 log "building backend and UI"
 rm -rf dist.prev ui/dist.prev
 [ -d dist ] && cp -a dist dist.prev
 [ -d ui/dist ] && cp -a ui/dist ui/dist.prev
 
 if ! npm run build; then
-    log "backend build failed; restoring the previous dist/"
-    rm -rf dist
-    [ -d dist.prev ] && mv dist.prev dist
+    log "backend build failed; rolling back bundle and dependencies"
+    rollback_artifacts
     exit 1
 fi
 
 if ! npm run build:ui; then
-    log "UI build failed; restoring the previous ui/dist/"
-    rm -rf ui/dist
-    [ -d ui/dist.prev ] && mv ui/dist.prev ui/dist
+    log "UI build failed; rolling back bundle and dependencies"
+    rollback_artifacts
     exit 1
 fi
-
-rm -rf dist.prev ui/dist.prev
 
 log "reloading pm2"
 # startOrReload is the idempotent form: it starts an app that is not running and
@@ -205,13 +222,18 @@ for _ in $(seq 1 20); do
 done
 
 if [ "$api_up" != true ]; then
-    log "the API did not come up within 20s (pm2 status: ${status:-unknown}, last HTTP: ${code:-none}); not recording this revision"
+    log "the API did not come up within 20s (pm2 status: ${status:-unknown}, last HTTP: ${code:-none}); rolling back"
     npx pm2 logs jobetl-api --lines 20 --nostream 2>/dev/null 9>&- || true
+    rollback_artifacts
+    # Best effort: put the previous bundle back in front of pm2 so the dashboard
+    # and any scrape keep working while the next tick retries.
+    npx pm2 startOrReload ecosystem.config.cjs --env production 9>&- || true
     exit 1
 fi
 
 # Only now is the revision "good": the new bundle answered on its port and the
 # PM2 process list is saved, so a reboot restores this version.
+rm -rf dist.prev ui/dist.prev node_modules.prev
 npx pm2 save --force >/dev/null 2>&1 9>&- || true
 printf '%s\n' "$REMOTE_REV" > "$STATE_FILE"
 

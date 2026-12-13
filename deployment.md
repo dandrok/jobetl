@@ -37,9 +37,10 @@ Set a budget alert before creating anything, so a mis-sized disk or a stray
 IPv4 address cannot run up a bill silently:
 
 ```bash
+# Thresholds are fractions: 0.5 = 50%, 1.0 = 100%. `percent=50` would mean $50.
 gcloud billing budgets create --billing-account=<ID> \
   --display-name=jobetl-free-tier --budget-amount=1USD \
-  --threshold-rule=percent=50 --threshold-rule=percent=100
+  --threshold-rule=percent=0.5 --threshold-rule=percent=1.0
 ```
 
 Do not create: external IPv4 addresses, `pd-balanced`/`pd-ssd` disks, snapshots
@@ -538,10 +539,26 @@ tables, so anything GCP wrote in the meantime is destroyed** — do this before
 11b, or accept the loss:
 
 ```bash
-# on GCP: stop writes first
-crontab -l | grep -v 'cli.js scrape' | crontab -
+# on GCP: quiesce BOTH jobs before touching the data. Removing the scrape entry
+# does not stop a run that is already in flight, and the deploy cron would
+# happily restart the API you just stopped.
+crontab -l | grep -v 'cli.js scrape\|pull-deploy' | crontab -
 npx pm2 stop jobetl-api
-# then repeat section 6's dump -> scp -> pg_restore -> db:migrate, and re-enable
+while pgrep -f 'cli.js scrape' >/dev/null; do echo "waiting for scrape"; sleep 10; done
+
+# Hold the shared lock for the whole restore so nothing starts writing mid-way.
+exec 8>.deploy.lock
+flock -w 3600 8
+
+DUMP="$(ls -1t ~/jobetl-*.dump | head -1)"
+echo "restoring $DUMP"
+docker exec -i jobetl-postgres pg_restore -U jobetl_user -d jobetl \
+  --clean --if-exists --no-owner < "$DUMP"
+npm run db:migrate
+
+exec 8>&-     # release before starting anything that writes
+
+# only after the restore succeeded: put the crontab back and start the API
 crontab -e && npx pm2 start ecosystem.config.cjs --env production
 ```
 
@@ -553,7 +570,10 @@ Run the verified setup for **3–5 days** before deleting anything.
 # --- AWS teardown, in this order ---
 aws ec2 stop-instances --instance-ids <id>          # keep as a fallback for a few days
 aws ec2 create-snapshot --volume-id <vol-id> --description "jobetl pre-GCP"
-aws ec2 describe-snapshots --snapshot-ids <snap-id> --query 'Snapshots[0].State'
+# create-snapshot returns immediately. Do not terminate until the snapshot is
+# COMPLETED, or you can delete the source volume with no usable backup.
+aws ec2 wait snapshot-completed --snapshot-ids <snap-id>
+aws ec2 describe-snapshots --snapshot-ids <snap-id> --query 'Snapshots[0].State'   # completed
 aws ec2 terminate-instances --instance-ids <id>
 # release the Elastic IP: this is what stops the $3.65/mo charge
 aws ec2 release-address --allocation-id <alloc-id>
@@ -567,32 +587,40 @@ terminating the instance and releasing the address do.
 ### 11e. Rollback
 
 The AWS box is stopped, its scrape cron is removed, and its API is stopped. All
-three must be restored, and the data policy is one-way unless you dump GCP first:
+three must be restored — but **in the right order**, because restoring AWS first
+lets it accept writes that a subsequent `pg_restore --clean` would erase.
 
 ```bash
-# --- rollback ---
-aws ec2 start-instances --instance-ids <id>
+# --- 1. stop GCP writes: nothing may change while you copy its database ---
+crontab -l | grep -v 'cli.js scrape\|pull-deploy' | crontab -
+npx pm2 stop jobetl-api
+while pgrep -f 'cli.js scrape' >/dev/null; do sleep 10; done
 
-# on the AWS box: put the cron back (saved in section 6) and start the API
-crontab ~/aws-crontab.bak
+# --- 2. copy GCP's database out ---
+docker exec jobetl-postgres pg_dump -U jobetl_user -Fc jobetl > ~/gcp-rollback.dump
+# laptop: scp 'ubuntu@[<gcp-ipv6>]:~/gcp-rollback.dump' . && scp gcp-rollback.dump ubuntu@<ec2-ip>:~/
+
+# --- 3. start AWS but NOT its writers, then restore into it ---
+aws ec2 start-instances --instance-ids <id>
+# on AWS: keep API and cron down until the restore finished
+npx pm2 stop jobetl-api 2>/dev/null || true
+docker exec -i jobetl-postgres pg_restore -U jobetl_user -d jobetl \
+  --clean --if-exists --no-owner < ~/gcp-rollback.dump
+npm run db:migrate
+
+# --- 4. only now resume AWS writes ---
+crontab ~/aws-crontab.bak          # the backup you took in section 6
 npx pm2 start ecosystem.config.cjs --env production
 ```
 
-**Any status change or scrape made on GCP during validation is lost on rollback**
-— it only exists in the GCP database. If you need it, dump GCP first and restore
-it into AWS before switching over:
+Then re-enable GCP or leave it idle; **do not run both scrapers** against one
+mental dataset.
 
-```bash
-# on GCP
-docker exec jobetl-postgres pg_dump -U jobetl_user -Fc jobetl > ~/gcp-rollback.dump
-# laptop: scp it across, then on AWS
-docker exec -i jobetl-postgres pg_restore -U jobetl_user -d jobetl \
-  --clean --if-exists --no-owner < ~/gcp-rollback.dump
-```
-
-Decide before you start: while validating, treat **GCP as the only place you
-touch statuses**, so a rollback costs you nothing. Scraped jobs can always be
-re-fetched; a manual `applied` flag cannot.
+About the data: a status you changed **only on GCP** is not automatically on AWS.
+Step 2–3 transfers it; skipping them means that edit is gone. Scraped jobs can
+always be re-fetched, a manual `applied` flag cannot. If you want a rollback to
+cost nothing, do the status edits on GCP only after you have decided to keep it,
+or accept step 2 as mandatory.
 
 ## Known limitations of this setup
 
