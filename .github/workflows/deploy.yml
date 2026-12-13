@@ -1,12 +1,15 @@
-name: Deploy (retired — pull-based now)
+name: Deploy (retired — deploys are pushed from the operator's laptop)
 
-# The push-over-SSH deploy is retired: production runs on an IPv6-only host and
-# GitHub-hosted runners have no IPv6 egress (actions/runner-images#668), so
-# `appleboy/ssh-action` cannot reach it.
+# Two hard constraints make CI-driven deploys impossible for this host:
+#   - The VM has no public IPv4, and github.com / api.github.com have no AAAA
+#     records, so the box cannot fetch its own source.
+#   - GitHub-hosted runners have no IPv6 egress (actions/runner-images#668), so
+#     they cannot SSH to an IPv6-only VM either.
 #
-# The VM pulls instead — see scripts/pull-deploy.sh and ops/crontab.example.
-# This workflow exists only so that anyone looking for the old pipeline finds
-# the explanation instead of a silent 404 in the Actions tab.
+# Deploys therefore run from a machine that has both address families:
+# ops/deploy-local.example.sh, copied to the gitignored scripts/deploy.local.sh.
+# This workflow exists so anyone looking for the old pipeline finds the reason
+# instead of a silent 404 in the Actions tab.
 on:
   workflow_dispatch:
 
@@ -19,8 +22,8 @@ jobs:
     steps:
       - name: Explain
         run: |
-          echo "Push deploy is retired."
-          echo "The GCP host is IPv6-only; hosted runners cannot SSH to it."
-          echo "Deploys are pull-based: scripts/pull-deploy.sh on a 5-minute cron."
-          echo "The host also cannot reach github.com (no AAAA), so it pulls from a"
-          echo "dual-stack mirror: see .github/workflows/mirror.yml and deployment.md."
+          echo "CI does not deploy this project."
+          echo "The VM is IPv6-only and cannot fetch from github.com; hosted runners"
+          echo "have no IPv6 and cannot reach it."
+          echo "Deploy from your laptop: ops/deploy-local.example.sh -> scripts/deploy.local.sh"
+          echo "See deployment.md sections 5 and 9."

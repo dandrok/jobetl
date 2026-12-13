@@ -8,8 +8,9 @@ over SSH:
 laptop ──ssh -L 8080──▶ nginx 127.0.0.1:8080 ──▶ node 127.0.0.1:3001 ──▶ postgres 127.0.0.1:5432
                               └── serves ui/dist              (pm2: jobetl-api)   (docker)
 
-cron ──▶ scripts/pull-deploy.sh   (git fetch over IPv6, rebuild, pm2 reload)
-cron ──▶ node dist/cli.js scrape  (outbound IPv6 → boards, Jina, DeepSeek, Resend)
+laptop ──rsync over IPv6──▶ scripts/deploy.local.sh: build under flock, pm2 reload
+cron   ──▶ node dist/cli.js scrape  (outbound IPv6 → boards, Jina, DeepSeek, Resend)
+cron   ──▶ ops/backup-db.sh         (nightly validated pg_dump)
 ```
 
 Cost: **$0/month** while it stays inside the Always Free limits — 1 `e2-micro`,
@@ -23,10 +24,13 @@ The previous setup (nginx on 443 with a Let's Encrypt certificate, a Cloudflare
 workflow over SSH) is **retired**. It cannot work here:
 
 - GitHub-hosted runners have **no IPv6 egress** (`actions/runner-images#668`),
-  so `appleboy/ssh-action` cannot reach an IPv6-only host. Deploys are pulled by
-  the VM instead.
+  so `appleboy/ssh-action` cannot reach an IPv6-only host.
+- `github.com` and `api.github.com` have **no AAAA records**, so the VM cannot
+  fetch its own source either.
 - There is no public IPv4 and no public HTTP port, so there is no certificate to
   issue and no DNS record to point anywhere.
+
+Deploys are therefore pushed from your laptop, which has both address families.
 
 `jobetl.thedotfile.com` should no longer resolve to anything — remove the
 Cloudflare record when you cut over.
@@ -211,62 +215,46 @@ curl -4 -m 5 -fsS https://example.com || echo "no IPv4 egress (expected)"
 
 The second command failing is correct and intended.
 
-## 5. Clone, configure, build
+## 5. Get the code onto the host
 
 **`github.com` has no AAAA record, so this host cannot clone or fetch from
-GitHub at all.** The pull-deploy model therefore needs a dual-stack git remote:
+GitHub.** The code arrives over IPv6 from your laptop, and the same path is used
+for every later deploy.
 
-1. In GitHub, enable the mirror workflow: create an empty repo on a dual-stack
-   host (Codeberg and GitLab both publish AAAA records), add a write deploy key
-   there, put the private key in the repository secret `MIRROR_SSH_KEY`, and set
-   the repository variable `MIRROR_REMOTE`, e.g.
-   `git@codeberg.org:dandrok/jobetl.git`.
-   **`MIRROR_HOST_KEY` is required** (the workflow fails without it): a complete
-   `known_hosts` line for the mirror host, verified out of band. Fetch it once on
-   a machine you trust and check the fingerprint against the host's published
-   key before pasting:
-
-   ```bash
-   ssh-keyscan -t ed25519 codeberg.org 2>/dev/null | tee /tmp/cb.key
-   ssh-keygen -lf /tmp/cb.key      # compare with Codeberg's published fingerprint
-   ```
-
-   Paste the single line from `/tmp/cb.key` into the variable. The workflow
-   deliberately does **not** fall back to scanning: `ssh-keyscan` retrieves the
-   key over the same connection it is supposed to authenticate.
-2. Run the mirror workflow **once, manually** (Actions → *Mirror to a dual-stack
-   remote* → *Run workflow*) and wait for it to succeed. Setting the secret and
-   variable does not trigger it, and an empty mirror cannot be cloned.
-3. Every later push to `master` force-pushes the same SHAs there
-   (`.github/workflows/mirror.yml`). Because SHAs are preserved,
-   `.deploy-state` on the VM stays meaningful. The workflow always publishes
-   `origin/master`, so a manual dispatch on another branch cannot publish that
-   branch by accident.
-
-Then clone **from the mirror**, with a read-only deploy key. Pin the host key
-first — the first clone would otherwise trust whatever key answers:
+On the host, create the target directory:
 
 ```bash
-ssh-keyscan -t ed25519 codeberg.org 2>/dev/null >> ~/.ssh/known_hosts
-# verify before trusting: ssh-keygen -lf ~/.ssh/known_hosts | grep codeberg
-
-ssh-keygen -t ed25519 -C jobetl-deploy -f ~/.ssh/jobetl_deploy -N ''
-cat ~/.ssh/jobetl_deploy.pub
-# → add it on the mirror host as a read-only deploy key
-
-cat >> ~/.ssh/config <<'EOF'
-Host codeberg.org
-  IdentityFile ~/.ssh/jobetl_deploy
-  IdentitiesOnly yes
-EOF
-
-git clone git@codeberg.org:dandrok/jobetl.git ~/jobetl
-cd ~/jobetl
-git remote -v      # origin must be the mirror, not github.com
+mkdir -p ~/jobetl
 ```
 
-If you would rather not run a mirror, the alternative is a public IPv4 on the
-VM ($3.65/month, step 3 without `--no-address`) — see the limitations table.
+On your laptop, from the repo root (the working tree must be clean and pushed):
+
+```bash
+cp ops/deploy-local.example.sh scripts/deploy.local.sh   # gitignored
+chmod +x scripts/deploy.local.sh
+JOBETL_HOST=<vm-ipv6> scripts/deploy.local.sh
+```
+
+That rsyncs the tree (excluding `.git`, `node_modules`, `dist`, `ui/dist`, `.env`,
+`logs`) and then, **on the host, under the same `flock` the scraper uses**:
+
+1. `npm ci` only when `package-lock.json` differs from the installed tree
+   (tracked in `.deps-state`), with the previous `node_modules` restored on
+   failure;
+2. `npm run db:migrate`;
+3. `npm run build` and `npm run build:ui`, rolling `dist/`, `ui/dist/` **and**
+   `node_modules/` back together if either fails;
+4. `pm2 startOrReload`, then a readiness gate (pm2 reports `online` **and** the
+   API answers on 127.0.0.1:3001) before `.deploy-state` records the revision.
+
+Because the build happens on the host, `dist/` is never shipped from a laptop
+with a different libc.
+
+The first run also installs dependencies, so it is the slow one on an e2-micro.
+
+If you would rather not push from your laptop, the alternative is a public IPv4
+on the VM ($3.65/month, step 3 without `no-address`), which restores the old
+GitHub-based flow — see the limitations table.
 
 **Stage the secrets from AWS first.** The three `scp` commands at the start of
 step 6 pull `jobetl-*.dump`, `cv.md`, `cv-ai.md` and `.env` down to your laptop;
@@ -452,32 +440,32 @@ DATABASE_URL='postgres://jobetl_user:PASSWORD@127.0.0.1:5433/jobetl' npm run db:
 `db:studio` binds `127.0.0.1` so the studio UI is never reachable from your LAN.
 Port 4983 is drizzle-kit's default; the dashboard is on 8080 through nginx.
 
-## 9. Cron: pull-deploy and scrape
+## 9. Cron: scrape and backups
 
-```bash
-crontab -e      # paste the contents of ops/crontab.example
-```
+There is **no deploy cron** — deploys are pushed from your laptop
+(section 5), and the host cannot pull anything. `ops/crontab.example` therefore
+contains only two entries:
 
-Two entries:
-
-- `*/5 * * * * scripts/pull-deploy.sh` — fetches `origin/master`, exits silently
-  when nothing moved, otherwise `git reset --hard`, `npm ci` **only when the
-  installed lockfile hash differs** from the target, migrations, build, then a
-  readiness check before the revision is recorded.
 - `0 11,19 * * * ... node dist/cli.js scrape` — the compiled bundle, not
   `tsx`/`npm run dev`, holding the same `flock` as the deploy so a rebuild can
   never swap source mid-run.
+- `15 3 * * * ops/backup-db.sh` — the nightly validated dump (section 10).
 
-**Install only the deploy line now.** Add the scrape line at cutover
+**Install only the backup line now.** Add the scrape line at cutover
 (section 11b): until the data restore is verified, a GCP scrape makes the counts
 diverge and would be overwritten by any re-restore.
 
-Verify the deploy line:
+```bash
+crontab -e      # paste the SHELL/PATH lines and the backup entry
+crontab -l      # confirm exactly what you intended
+```
+
+Verify:
 
 ```bash
-tail -f ~/jobetl/logs/deploy.log
 sudo systemctl status cron
 npx pm2 logs jobetl-api --lines 50
+ls -lh ~/jobetl/logs/
 ```
 
 ## 10. Backups
@@ -512,8 +500,9 @@ is verified — so a re-restore can never overwrite new GCP rows.
 - [ ] Dashboard loads over the tunnel and login works
 - [ ] `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3001/api/jobs` → `401`
 - [ ] `npx pm2 status` → `jobetl-api` **online**
-- [ ] `pull-deploy.sh` picks up a commit: push a trivial commit, watch
-      `~/jobetl/logs/deploy.log`, confirm `.deploy-state` advances
+- [ ] a deploy from your laptop works: `JOBETL_HOST=<ipv6> scripts/deploy.local.sh`,
+      then `cat ~/jobetl/.deploy-state` on the host shows the commit you pushed
+- [ ] `npx pm2 status` → `jobetl-api` **online** after that reload
 - [ ] no `nofluffjobs` entries in the log (it is disabled — it should be absent)
 
 ### 11b. Enable GCP scraping, then run it twice
@@ -542,7 +531,7 @@ tables, so anything GCP wrote in the meantime is destroyed** — do this before
 # on GCP: quiesce BOTH jobs before touching the data. Removing the scrape entry
 # does not stop a run that is already in flight, and the deploy cron would
 # happily restart the API you just stopped.
-crontab -l | grep -v 'cli.js scrape\|pull-deploy' | crontab -
+crontab -l | grep -v 'cli.js scrape' | crontab -
 npx pm2 stop jobetl-api
 while pgrep -f 'cli.js scrape' >/dev/null; do echo "waiting for scrape"; sleep 10; done
 
@@ -592,7 +581,7 @@ lets it accept writes that a subsequent `pg_restore --clean` would erase.
 
 ```bash
 # --- 1. stop GCP writes: nothing may change while you copy its database ---
-crontab -l | grep -v 'cli.js scrape\|pull-deploy' | crontab -
+crontab -l | grep -v 'cli.js scrape' | crontab -
 npx pm2 stop jobetl-api
 while pgrep -f 'cli.js scrape' >/dev/null; do sleep 10; done
 
@@ -626,7 +615,7 @@ or accept step 2 as mandatory.
 
 | Limitation | Consequence |
 |---|---|
-| **No IPv4 egress, and `github.com` has no AAAA record** | The host cannot clone or fetch from GitHub. Deployment requires a dual-stack mirror (Codeberg/GitLab via `.github/workflows/mirror.yml`) or a public IPv4. This is the main reason to reconsider the $0 target. |
+| **No IPv4 egress, and `github.com` has no AAAA record** | The host cannot clone or fetch from GitHub, and hosted runners cannot reach it. Deploys are pushed from your laptop over IPv6 (`ops/deploy-local.example.sh`). A public IPv4 ($3.65/mo) would restore GitHub-based deploys instead. |
 | No IPv4 egress at all | `nofluffjobs` is disabled in `src/core/config.ts` (it is the only source without AAAA). Re-enabling needs a public IPv4 ($3.65/mo), Cloud NAT (~$32/mo), or a WARP SOCKS5 proxy for that one fetcher. |
 | No public web | The dashboard is SSH-tunnel only. No phone access unless your phone has IPv6 and an SSH client. |
 | e2-micro (~0.25 vCPU sustained) | Builds take minutes. Swap is required; builds run on the host because Actions cannot ship artifacts to an IPv6-only box. |
