@@ -157,16 +157,22 @@ jobs:
 
           // A DoH answer can fail (SERVFAIL / NXDOMAIN) and return no Answer at
           // all. That is not the same as "no AAAA record", so carry the status.
+          // Transport/parse errors are caught here too: one bad response must
+          // not discard the rows already collected.
           async function query(host, type) {
             const url = `https://cloudflare-dns.com/dns-query?name=${host}&type=${type}`;
-            const res = await fetch(url, { headers: { accept: "application/dns-json" } });
-            if (!res.ok) return { ok: false, reason: `HTTP ${res.status}`, types: [] };
-            const body = await res.json();
-            return {
-              ok: body.Status === 0,
-              reason: `DNS status ${body.Status}`,
-              types: (body.Answer || []).map((r) => r.type)
-            };
+            try {
+              const res = await fetch(url, { headers: { accept: "application/dns-json" } });
+              if (!res.ok) return { ok: false, reason: `HTTP ${res.status}`, types: [] };
+              const body = await res.json();
+              return {
+                ok: body.Status === 0,
+                reason: `DNS status ${body.Status}`,
+                types: (body.Answer || []).map((r) => r.type)
+              };
+            } catch (err) {
+              return { ok: false, reason: err.message, types: [] };
+            }
           }
 
           (async () => {
@@ -208,6 +214,13 @@ jobs:
         env:
           EU_BASELINE: ${{ inputs.eu_baseline }}
         run: |
+          # Some adapters proxy discovery through r.jina.ai (pracujpl today), so
+          # their counts measure Jina's egress, not this runner's. Detect that
+          # from the source tree instead of hardcoding a name that will drift.
+          PROXIED_SOURCES="$(grep -l 'r\.jina\.ai' src/scrapers/*.ts 2>/dev/null \
+            | xargs -r -n1 basename | sed 's/\.ts$//' | paste -sd, -)"
+          export PROXIED_SOURCES
+
           node - <<'NODE'
           const fs = require("node:fs");
 
@@ -248,6 +261,13 @@ jobs:
           }
           const hasBaseline = Object.keys(baseline).length > 0;
 
+          const proxied = new Set(
+            String(process.env.PROXIED_SOURCES || "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          );
+
           const out = ["", "## Discovery counts (US runner)", ""];
           const header = ["Profile", "Source", "Status", "US", ...(hasBaseline ? ["EU", "delta"] : [])];
           out.push(`| ${header.join(" | ")} |`);
@@ -261,6 +281,7 @@ jobs:
             (profileName === "software" ? baseline[source] : undefined);
 
           const drops = [];
+          const proxiedDrops = [];
           const matchedBaselineKeys = new Set();
           let compared = 0;
           let rowCount = 0;
@@ -268,7 +289,12 @@ jobs:
           for (const [profileName, sources] of Object.entries(counts)) {
             for (const [source, data] of Object.entries(sources)) {
               rowCount += 1;
-              const row = [`${profileName}`, `\`${source}\``, data.status, String(data.listings)];
+              const row = [
+                `${profileName}`,
+                `\`${source}\`${proxied.has(source) ? " †" : ""}`,
+                data.status,
+                String(data.listings)
+              ];
               if (hasBaseline) {
                 const scopedKey = `${profileName}.${source}`;
                 const flatKey = profileName === "software" ? source : undefined;
@@ -279,7 +305,10 @@ jobs:
                   const delta = data.listings - eu;
                   const pct = eu === 0 ? "n/a" : `${Math.round((delta / eu) * 100)}%`;
                   row.push(String(eu), `${delta >= 0 ? "+" : ""}${delta} (${pct})`);
-                  if (delta < 0) drops.push(`${profileName}.${source} ${delta}`);
+                  if (delta < 0) {
+                    const entry = `${profileName}.${source} ${delta}`;
+                    (proxied.has(source) ? proxiedDrops : drops).push(entry);
+                  }
                 } else {
                   row.push("-", "-");
                 }
@@ -291,15 +320,13 @@ jobs:
           const unmatchedKeys = Object.keys(baseline).filter((k) => !matchedBaselineKeys.has(k));
 
           out.push("");
-          if (drops.length > 0) {
-            out.push(`**Fewer listings than the EU baseline:** ${drops.join(", ")}`);
-            if (unmatchedKeys.length > 0) {
-              out.push(
-                `Baseline keys that matched no parsed source: ${unmatchedKeys.join(", ")}` +
-                  " (keys are `<profile>.<source>`, e.g. `software.pracujpl`)."
-              );
-            }
-          } else if (!hasBaseline) {
+          const unmatchedLine =
+            unmatchedKeys.length > 0
+              ? `Baseline keys that matched no parsed source: ${unmatchedKeys.join(", ")}` +
+                " (keys are `<profile>.<source>`, e.g. `software.pracujpl`)."
+              : null;
+
+          if (!hasBaseline) {
             out.push(
               "No `eu_baseline` supplied. Re-run with the per-source counts from" +
                 " `~/jobetl/logs/crawler.log` to get a delta table."
@@ -310,6 +337,16 @@ jobs:
                 " source, so nothing was compared. Keys are `<profile>.<source>`" +
                 " (e.g. `software.pracujpl`)."
             );
+          } else if (drops.length > 0) {
+            out.push(`**Fewer listings from this runner's IP:** ${drops.join(", ")}`);
+            if (unmatchedLine) out.push(unmatchedLine);
+          } else if (proxiedDrops.length > 0) {
+            out.push(
+              "**No direct source returned fewer listings.** Proxied sources did" +
+                ` (${proxiedDrops.join(", ")}), but those counts come from Jina, not` +
+                " this runner — see the footnote."
+            );
+            if (unmatchedLine) out.push(unmatchedLine);
           } else if (compared < rowCount) {
             out.push(
               `**No decrease among the ${compared} of ${rowCount} rows that had a` +
@@ -317,6 +354,15 @@ jobs:
             );
           } else {
             out.push("**No source returned fewer listings than the EU baseline.**");
+          }
+
+          if (proxied.size > 0) {
+            out.push(
+              "",
+              `† ${[...proxied].join(", ")} proxy discovery through \`r.jina.ai\`,` +
+                " so those counts reflect Jina's egress location, not this runner's." +
+                " Their presence proves the source works, not that a US IP is safe."
+            );
           }
           out.push("", "### Raw check-sources output", "", "```", raw.trim(), "```");
 
