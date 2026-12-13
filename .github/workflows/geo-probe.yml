@@ -1,0 +1,469 @@
+name: Geo & Network Probe
+
+# One-off diagnostic, manual dispatch only. Answers three questions before a
+# host migration:
+#
+#   1. Which boards change behaviour when discovery runs from a US egress
+#      instead of the current EU box (geo-filters, WAF challenges, redirects).
+#   2. Whether this runner has any IPv6 at all (it decides whether an
+#      IPv6-only host can still receive SSH deploys).
+#   3. Which sources are IPv4-only, from a resolver both sides can query.
+#
+# Read-only by design: no secrets, no connectable DATABASE_URL, no DeepSeek
+# calls, no writes. Discovery only — the correct signal for the *direct*
+# adapters, because detail extraction goes through r.jina.ai and leaves from
+# Jina's network. Note that pracuj.pl also proxies *discovery* through Jina
+# (anonymously), so its count is marked † and excluded from geo conclusions.
+on:
+  workflow_dispatch:
+    inputs:
+      eu_baseline:
+        description: 'Optional EU baseline JSON, e.g. {"software.justjoinit":120,"software.nofluffjobs":80}'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: geo-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      # config.ts throws at import time when DATABASE_URL is missing.
+      # check-sources never opens a connection, so this only has to parse.
+      DATABASE_URL: postgres://probe:probe@127.0.0.1:5432/probe
+      # Mirrors DEFAULT_FETCH_HEADERS in src/pipeline/run.ts so the raw probes
+      # are comparable with what the adapters actually send.
+      PROBE_UA: 'Mozilla/5.0 (compatible; jobetl/1.0; +https://github.com/dandrok/jobetl) AppleWebKit/537.36 (KHTML, like Gecko)'
+
+    steps:
+      - name: Egress identity and IPv6 reachability
+        run: |
+          set -uo pipefail
+
+          # One dual-stack endpoint for both families. ipinfo.io's AAAA record
+          # does not resolve through every resolver, which reads as "no IPv6"
+          # and would be wrong; Cloudflare's trace answers on both.
+          trace4="$(curl -4 -fsS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace || true)"
+          trace6="$(curl -6 -fsS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace || true)"
+
+          field() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
+
+          ipv4_ip="$(field "$trace4" ip)"
+          ipv4_loc="$(field "$trace4" loc)"
+          ipv4_colo="$(field "$trace4" colo)"
+          ipv6_ip="$(field "$trace6" ip)"
+
+          # A failed curl is not proof of no IPv6: DNS or the endpoint can fail
+          # on a perfectly routed host. Check for a global route first.
+          if ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1; then
+            if [ -n "$ipv6_ip" ]; then ipv6_state="ok"; else ipv6_state="endpoint-failed"; fi
+          else
+            ipv6_state="no-route"
+          fi
+
+          case "$ipv6_state" in
+            ok)              ipv6_row="| IPv6 | \`$ipv6_ip\` | reachable |" ;;
+            endpoint-failed) ipv6_row="| IPv6 | **endpoint failed** | inconclusive: route exists, probe did not answer |" ;;
+            *)               ipv6_row="| IPv6 | **no global route** | runner has no IPv6 egress |" ;;
+          esac
+
+          {
+            echo "## Egress identity"
+            echo
+            echo "| Family | Endpoint | Location |"
+            echo "|---|---|---|"
+            echo "| IPv4 | \`${ipv4_ip:-unreachable}\` | ${ipv4_loc:-?} (edge ${ipv4_colo:-?}) |"
+            echo "$ipv6_row"
+            echo
+            case "$ipv6_state" in
+              endpoint-failed)
+                echo "> IPv6 routing exists but the probe endpoint failed. Inconclusive;"
+                echo "> retry before drawing any conclusion about IPv6-only deploys."
+                ;;
+              no-route)
+                echo "> No global IPv6 route. This runner cannot SSH to an IPv6-only host"
+                echo "> (actions/runner-images#668): such a box needs a tunnel, or a"
+                echo "> pull-based deploy instead of the current push-deploy."
+                ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Downstream steps must not label counts by geography this step did not
+          # actually verify: `runs-on: ubuntu-latest` selects an OS image, not a
+          # region, and the trace can fail.
+          echo "PROBE_EGRESS_LOC=${ipv4_loc:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Raw HTTP probe (before adapters)
+        run: |
+          set -uo pipefail
+          # Default locally so a missing env var cannot silently turn every row
+          # into 000 via an unbound-variable abort inside the subshell.
+          UA="${PROBE_UA:-Mozilla/5.0 (compatible; jobetl/1.0)}"
+
+          {
+            echo ""
+            echo "## Raw HTTP probe"
+            echo ""
+            echo "| URL | code | bytes | secs | redirect | headers |"
+            echo "|---|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for url in \
+            https://justjoin.it/ \
+            https://nofluffjobs.com/ \
+            https://bulldogjob.com/ \
+            https://it.pracuj.pl/ \
+            https://thesmartjobs.com/ ; do
+            # Capture headers from the same GET that produces the status code.
+            # `curl -I` would send a second HEAD request, which can return a
+            # different status (e.g. 405) and drop a cf-mitigated marker.
+            hdrs_file="$(mktemp)"
+            # No `|| echo` fallback: curl's -w output is written even on a failed
+            # transfer, so appending a second record would shift every column.
+            # A failure lands as http_code 000, which is what we want to show.
+            out="$(curl -sS --max-time 30 -D "$hdrs_file" -o /dev/null \
+              -A "$UA" \
+              -H 'Accept-Language: en-US,en;q=0.9,pl;q=0.8' \
+              -w '%{http_code}|%{size_download}|%{time_total}|%{redirect_url}' \
+              "$url" 2>/dev/null)" || true
+            # A DNS failure aborts before the transfer starts, so -w writes
+            # nothing at all. Fill only the empty case; never append.
+            [ -n "$out" ] || out='000|0|0|'
+            code="$(printf '%s' "$out" | cut -d'|' -f1)"
+            bytes="$(printf '%s' "$out" | cut -d'|' -f2)"
+            secs="$(printf '%s' "$out" | cut -d'|' -f3)"
+            redirect="$(printf '%s' "$out" | cut -d'|' -f4)"
+            # tolower() for matching, print the original record: IGNORECASE is a
+            # gawk extension and the runner's default awk (mawk) ignores it,
+            # which would drop `Server:`/`Cf-Mitigated:` in title case.
+            hdrs="$(tr -d '\r' < "$hdrs_file" 2>/dev/null \
+              | awk '{ lowered = tolower($0) } lowered ~ /^(server|cf-mitigated|location):/ { printf "%s ", $0 }' \
+              | cut -c1-80 || true)"
+            rm -f "$hdrs_file"
+            echo "| \`$url\` | $code | $bytes | $secs | ${redirect:--} | ${hdrs:--} |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: DNS view of each source (AAAA presence)
+        run: |
+          # `node -` reads stdin: top-level await plus require() triggers
+          # ERR_AMBIGUOUS_MODULE_SYNTAX, so the async work lives in an IIFE and
+          # the script stays unambiguously CommonJS.
+          node - <<'NODE'
+          const fs = require("node:fs");
+          const hosts = ["justjoin.it", "nofluffjobs.com", "bulldogjob.com", "it.pracuj.pl", "thesmartjobs.com"];
+
+          // A DoH answer can fail (SERVFAIL / NXDOMAIN) and return no Answer at
+          // all. That is not the same as "no AAAA record", so carry the status.
+          // Transport/parse errors are caught here too: one bad response must
+          // not discard the rows already collected.
+          async function query(host, type) {
+            const url = `https://cloudflare-dns.com/dns-query?name=${host}&type=${type}`;
+            try {
+              const res = await fetch(url, {
+                headers: { accept: "application/dns-json" },
+                // A resolver that stalls mid-body would otherwise hold this loop
+                // until the job timeout and starve the discovery step.
+                signal: AbortSignal.timeout(8000)
+              });
+              if (!res.ok) return { ok: false, reason: `HTTP ${res.status}`, types: [] };
+              const body = await res.json();
+              return {
+                ok: body.Status === 0,
+                reason: `DNS status ${body.Status}`,
+                types: (body.Answer || []).map((r) => r.type)
+              };
+            } catch (err) {
+              return { ok: false, reason: err.message, types: [] };
+            }
+          }
+
+          (async () => {
+            const rows = [];
+            for (const host of hosts) {
+              const [a, aaaa] = await Promise.all([query(host, "A"), query(host, "AAAA")]);
+              // A CNAME in the answer is not an IPv4 address: `www` records often
+              // resolve to an alias with no A record in the same response.
+              const aCell = a.ok ? (a.types.includes(1) ? "yes" : "no") : "**query failed**";
+              const aaaaCell = aaaa.ok ? (aaaa.types.includes(28) ? "yes" : "**no**") : "**query failed**";
+              rows.push(`| \`${host}\` | ${aCell} | ${aaaaCell} |`);
+              if (!a.ok || !aaaa.ok) {
+                console.log(`::warning::DNS query failed for ${host}: ${a.reason} / ${aaaa.reason}`);
+              }
+            }
+
+            fs.appendFileSync(
+              process.env.GITHUB_STEP_SUMMARY,
+              ["", "## DNS view (Cloudflare DoH)", "", "| Host | A | AAAA |", "|---|---|---|", ...rows, ""].join("\n") + "\n"
+            );
+            console.log(rows.join("\n"));
+          })().catch((err) => {
+            console.log(`::warning::DNS view failed: ${err.message}`);
+            fs.appendFileSync(
+              process.env.GITHUB_STEP_SUMMARY,
+              ["", "## DNS view (Cloudflare DoH)", "", `**Failed:** ${err.message}`, ""].join("\n") + "\n"
+            );
+          });
+          NODE
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run check-sources from this runner's IP
+        run: |
+          set +e
+          npm run check:sources 2>&1 | tee /tmp/check-sources.txt
+          echo "CHECK_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+
+      - name: Per-source counts and EU delta
+        env:
+          EU_BASELINE: ${{ inputs.eu_baseline }}
+        run: |
+          # Some adapters proxy discovery through r.jina.ai (pracujpl today), so
+          # their counts measure Jina's egress, not this runner's. Detect that
+          # from the source tree instead of hardcoding a name that will drift.
+          PROXIED_SOURCES="$(grep -l 'r\.jina\.ai' src/scrapers/*.ts 2>/dev/null \
+            | xargs -r -n1 basename | sed 's/\.ts$//' | paste -sd, -)"
+          export PROXIED_SOURCES
+
+          node - <<'NODE'
+          const fs = require("node:fs");
+
+          const raw = fs.readFileSync("/tmp/check-sources.txt", "utf8");
+          const counts = {};
+          let profile = "unknown";
+
+          for (const line of raw.split("\n")) {
+            const profileMatch = line.match(/Profile:\s*(\S+)/);
+            if (profileMatch) {
+              profile = profileMatch[1].trim();
+              counts[profile] = counts[profile] ?? {};
+              continue;
+            }
+            if (!line.includes("│")) continue;
+            const cols = line.split("│").map((c) => c.trim());
+            if (cols.length < 4) continue;
+            const source = cols[0];
+            if (!/^[a-z][a-z0-9]*$/.test(source)) continue;
+            counts[profile] = counts[profile] ?? {};
+            counts[profile][source] = { status: cols[1], listings: Number(cols[2]) || 0 };
+          }
+
+          let baseline = {};
+          const baselineRequested = Boolean(process.env.EU_BASELINE && process.env.EU_BASELINE.trim());
+          if (baselineRequested) {
+            try {
+              const parsed = JSON.parse(process.env.EU_BASELINE);
+              // `null`, arrays and scalars all parse successfully; only a plain
+              // object is a usable key→count map, and Object.keys(null) throws.
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                // Number(false) === 0 and Number("") === 0, so a non-numeric
+                // value must not silently become a real baseline.
+                const valid = {};
+                const rejected = [];
+                for (const [key, value] of Object.entries(parsed)) {
+                  if (Number.isInteger(value) && value >= 0) valid[key] = value;
+                  else rejected.push(`${key}=${JSON.stringify(value)}`);
+                }
+                baseline = valid;
+                if (rejected.length > 0) {
+                  console.log(`::warning::eu_baseline entries must be non-negative integers, ignoring: ${rejected.join(", ")}`);
+                }
+              } else {
+                console.log("::warning::eu_baseline must be a JSON object, ignoring it");
+              }
+            } catch (err) {
+              console.log(`::warning::eu_baseline is not valid JSON, skipping diff: ${err.message}`);
+            }
+          }
+          const hasBaseline = Object.keys(baseline).length > 0;
+
+          const proxied = new Set(
+            String(process.env.PROXIED_SOURCES || "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          );
+
+          const egressLoc = String(process.env.PROBE_EGRESS_LOC || "unknown").trim();
+          const egressVerified = /^[A-Z]{2}$/.test(egressLoc);
+          const egressLabel = egressVerified ? egressLoc : "unknown";
+
+          const out = ["", `## Discovery counts (runner egress: ${egressLabel})`, ""];
+          if (!egressVerified || egressLoc !== "US") {
+            out.push(
+              `> **Runner egress was ${egressLabel}, not verified as US.** These counts` +
+                " describe one runner's behaviour; they do not establish US behaviour",
+              "> on their own. Re-run before attributing any difference to geography.",
+              ""
+            );
+          }
+          const header = ["Profile", "Source", "Status", `Runner (${egressLabel})`, ...(hasBaseline ? ["EU", "delta"] : [])];
+          out.push(`| ${header.join(" | ")} |`);
+          out.push(`|${header.map(() => "---").join("|")}|`);
+
+          // Baselines are keyed "<profile>.<source>" so the ai profile's counts
+          // are never diffed against the software profile's totals. A bare
+          // "<source>" key is read as the software profile.
+          const lookupBaseline = (profileName, source) =>
+            baseline[`${profileName}.${source}`] ??
+            (profileName === "software" ? baseline[source] : undefined);
+
+          const drops = [];
+          const proxiedDrops = [];
+          const matchedBaselineKeys = new Set();
+          let compared = 0;
+          let comparedDirect = 0;
+          let rowCount = 0;
+          let comparable = 0;
+
+          for (const [profileName, sources] of Object.entries(counts)) {
+            for (const [source, data] of Object.entries(sources)) {
+              rowCount += 1;
+              const row = [
+                `${profileName}`,
+                `\`${source}\`${proxied.has(source) ? " †" : ""}`,
+                data.status,
+                String(data.listings)
+              ];
+              // A skipped source was never queried (e.g. a profile-disabled
+              // board). Comparing it to a baseline would invent a drop, and an
+              // enabled source returning a real 0 must still be compared.
+              const skipped = /⏭/.test(data.status);
+              if (!skipped) comparable += 1;
+              if (hasBaseline) {
+                const scopedKey = `${profileName}.${source}`;
+                const flatKey = profileName === "software" ? source : undefined;
+                const eu = Number(lookupBaseline(profileName, source));
+                if (skipped) {
+                  row.push("-", "skipped");
+                } else if (Number.isFinite(eu)) {
+                  compared += 1;
+                  if (!proxied.has(source)) comparedDirect += 1;
+                  matchedBaselineKeys.add(scopedKey in baseline ? scopedKey : flatKey);
+                  const delta = data.listings - eu;
+                  const pct = eu === 0 ? "n/a" : `${Math.round((delta / eu) * 100)}%`;
+                  row.push(String(eu), `${delta >= 0 ? "+" : ""}${delta} (${pct})`);
+                  if (delta < 0) {
+                    const entry = `${profileName}.${source} ${delta}`;
+                    (proxied.has(source) ? proxiedDrops : drops).push(entry);
+                  }
+                } else {
+                  row.push("-", "-");
+                }
+              }
+              out.push(`| ${row.join(" | ")} |`);
+            }
+          }
+
+          const unmatchedKeys = Object.keys(baseline).filter((k) => !matchedBaselineKeys.has(k));
+
+          out.push("");
+          const unmatchedLine =
+            unmatchedKeys.length > 0
+              ? `Baseline keys that matched no parsed source: ${unmatchedKeys.join(", ")}` +
+                " (keys are `<profile>.<source>`, e.g. `software.pracujpl`)."
+              : null;
+
+          if (!hasBaseline) {
+            out.push(
+              baselineRequested
+                ? "**No usable `eu_baseline` entries.** Keys are `<profile>.<source>` and" +
+                    " values must be non-negative integers; nothing was compared."
+                : "No `eu_baseline` supplied. Re-run with the per-source counts from" +
+                    " `~/jobetl/logs/crawler.log` to get a delta table."
+            );
+          } else if (compared === 0) {
+            out.push(
+              "**Inconclusive:** none of the supplied baseline keys matched a parsed" +
+                " source, so nothing was compared. Keys are `<profile>.<source>`" +
+                " (e.g. `software.pracujpl`)."
+            );
+          } else if (comparedDirect === 0) {
+            out.push(
+              "**Inconclusive for direct sources:** no direct source had a baseline to" +
+                ` compare against. Only Jina-proxied sources were comparable (${compared}` +
+                " row(s)), and their counts come from Jina, not this runner."
+            );
+            if (unmatchedLine) out.push(unmatchedLine);
+          } else if (drops.length > 0) {
+            out.push(`**Fewer listings from this runner's IP:** ${drops.join(", ")}`);
+            out.push(
+              "",
+              "A drop is a **signal to investigate, not a cause**. An upstream outage" +
+                " or a bad keyword set produces the same result. Before attributing it" +
+                " to geography or a WAF, run the EU box at the same revision and" +
+                " configuration, ideally the same hour."
+            );
+            if (unmatchedLine) out.push(unmatchedLine);
+          } else if (proxiedDrops.length > 0) {
+            out.push(
+              `**No direct source returned fewer listings** (${comparedDirect} compared).` +
+                ` Proxied sources did (${proxiedDrops.join(", ")}), but those counts come` +
+                " from Jina, not this runner — see the footnote."
+            );
+            if (unmatchedLine) out.push(unmatchedLine);
+          } else if (compared < comparable) {
+            out.push(
+              `**No decrease among the ${compared} of ${comparable} comparable rows that` +
+                " had a baseline.** Unmatched rows show `-`; treat this as partial evidence."
+            );
+          } else {
+            out.push("**No source returned fewer listings than the EU baseline.**");
+          }
+
+          if (proxied.size > 0) {
+            out.push(
+              "",
+              `† ${[...proxied].join(", ")} proxy discovery through \`r.jina.ai\`,` +
+                " so those counts reflect Jina's egress location, not this runner's." +
+                " Their presence proves the source works, not that a US IP is safe."
+            );
+          }
+          out.push("", "### Raw check-sources output", "", "```", raw.trim(), "```");
+
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, out.join("\n") + "\n");
+          fs.writeFileSync("/tmp/counts.json", JSON.stringify(counts, null, 2));
+          // Lets the verdict step tell "the CLI found a bad source" apart from
+          // "the CLI never ran".
+          fs.appendFileSync(process.env.GITHUB_ENV, `ROWS_PARSED=${rowCount}\n`);
+          console.log(JSON.stringify(counts, null, 2));
+          NODE
+
+      - name: Verdict
+        run: |
+          {
+            echo ""
+            echo "## Exit status"
+            echo ""
+            if [ "${CHECK_EXIT:-0}" = "0" ]; then
+              echo "- \`check:sources\` exited 0: every enabled source returned listings."
+            elif [ "${ROWS_PARSED:-0}" = "0" ]; then
+              echo "- \`check:sources\` exited ${CHECK_EXIT} before printing any source row."
+              echo "  That is a **diagnostic failure** (missing env, import error, network"
+              echo "  blocked), not a source failure. Nothing above is a scraping result."
+            else
+              echo "- \`check:sources\` exited ${CHECK_EXIT}: at least one source was degraded or errored."
+              echo "  Compare against an EU run before blaming selectors — a runner-only zero"
+              echo "  is a geo/WAF candidate, not a DOM change."
+            fi
+            echo ""
+            echo "Discovery only. Detail extraction runs through \`r.jina.ai\` and leaves from"
+            echo "Jina's network, so this run does **not** exercise this runner's IP against"
+            echo "offer pages."
+          } >> "$GITHUB_STEP_SUMMARY"
