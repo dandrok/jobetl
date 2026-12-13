@@ -2,8 +2,13 @@ module.exports = {
   apps: [
     {
       name: "jobetl-api",
-      script: "npm",
-      args: "run api",
+      // Compiled bundle, not `npm run api` (which is `tsx src/cli.ts serve`).
+      // tsx adds ~100 MB RSS and a TypeScript transform on every boot; on a 1 GB
+      // e2-micro that is the difference between comfortable and swapping.
+      // pull-deploy.sh guarantees dist/cli.js exists before reloading.
+      script: "dist/cli.js",
+      args: "serve",
+      interpreter: "node",
       env_production: {
         NODE_ENV: "production",
         // Bind loopback only: nginx is the only thing that should reach this.

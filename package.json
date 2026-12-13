@@ -24,6 +24,7 @@
     "test:watch": "vitest",
     "db:start": "docker compose up -d",
     "db:stop": "docker compose down",
+    "db:studio": "drizzle-kit studio --host 127.0.0.1",
     "langfuse:start": "docker compose -f docker-compose.langfuse.yml up -d",
     "langfuse:stop": "docker compose -f docker-compose.langfuse.yml down",
     "db:generate": "drizzle-kit generate",

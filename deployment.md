@@ -1,302 +1,611 @@
-# Deploying the dashboard at https://jobetl.thedotfile.com
+# Deploying JobETL on GCP Always Free (IPv6-only, no public web)
 
-The dashboard is a static Svelte bundle plus a small JSON API. In production
-nginx terminates TLS, serves `ui/dist` directly, and proxies `/api/*` to the
-Node process on loopback. Node is never exposed to the internet.
+Production runs on a single Google Cloud `e2-micro` in `us-east1`, with **no
+external IPv4 address** and **no public HTTP listener**. Everything is reached
+over SSH:
 
 ```text
-browser ──HTTPS──▶ nginx ──HTTP──▶ 127.0.0.1:3001 (pm2: jobetl-api) ──▶ postgres
-                     │
-                     └── serves ui/dist directly
+laptop ──ssh -L 8080──▶ nginx 127.0.0.1:8080 ──▶ node 127.0.0.1:3001 ──▶ postgres 127.0.0.1:5432
+                              └── serves ui/dist              (pm2: jobetl-api)   (docker)
+
+cron ──▶ scripts/pull-deploy.sh   (git fetch over IPv6, rebuild, pm2 reload)
+cron ──▶ node dist/cli.js scrape  (outbound IPv6 → boards, Jina, DeepSeek, Resend)
 ```
 
-`thedotfile.com` itself stays on Netlify and is untouched. A subdomain pointed
-straight at EC2 avoids proxying through Netlify, which would add a second
-forwarding hop and make `X-Forwarded-For` partly attacker-controlled.
+Cost: **$0/month** while it stays inside the Always Free limits — 1 `e2-micro`,
+30 GB `pd-standard`, 1 GB egress (Premium tier) or 200 GB (Standard tier), in
+`us-west1`/`us-central1`/`us-east1` only.
 
-## 1. DNS (Cloudflare)
+## What this replaces
 
-`thedotfile.com` uses Cloudflare nameservers (`megan.ns.cloudflare.com`,
-`seamus.ns.cloudflare.com`), so the record goes in the **Cloudflare dashboard**,
-not Netlify. Netlify only serves the site itself: `www` is a CNAME to
-`thedotfile.netlify.app`. This record is a sibling and does not affect it.
+The previous setup (nginx on 443 with a Let's Encrypt certificate, a Cloudflare
+`A` record for `jobetl.thedotfile.com`, and a push-to-deploy GitHub Actions
+workflow over SSH) is **retired**. It cannot work here:
 
-In Cloudflare → DNS → Records → Add record:
+- GitHub-hosted runners have **no IPv6 egress** (`actions/runner-images#668`),
+  so `appleboy/ssh-action` cannot reach an IPv6-only host. Deploys are pulled by
+  the VM instead.
+- There is no public IPv4 and no public HTTP port, so there is no certificate to
+  issue and no DNS record to point anywhere.
 
-| Field | Value |
-|---|---|
-| Type | `A` |
-| Name | `jobetl` |
-| IPv4 address | the EC2 public IP (same host as the `EC2_HOST` GitHub secret) |
-| Proxy status | **DNS only (grey cloud)** |
-| TTL | Auto |
+`jobetl.thedotfile.com` should no longer resolve to anything — remove the
+Cloudflare record when you cut over.
 
-**Proxy status must be grey, not orange.** With Cloudflare proxying enabled:
+## 0. Guardrails
 
-- Cloudflare terminates TLS itself, so the Let's Encrypt cert on the box is not
-  what visitors see, and `certbot --nginx` renewals get more fragile.
-- nginx sees Cloudflare's IP as `$remote_addr`, so `X-Real-IP` becomes a
-  Cloudflare address and every visitor shares one login rate-limit bucket. The
-  real client IP would only be in `CF-Connecting-IP`, which this app does not
-  read.
-
-Grey cloud keeps exactly one trusted proxy hop (nginx), which is what the rate
-limiter is built for.
-
-Confirm it resolves before continuing, or certbot will fail:
+Set a budget alert before creating anything, so a mis-sized disk or a stray
+IPv4 address cannot run up a bill silently:
 
 ```bash
-getent hosts jobetl.thedotfile.com
+gcloud billing budgets create --billing-account=<ID> \
+  --display-name=jobetl-free-tier --budget-amount=1USD \
+  --threshold-rule=percent=50 --threshold-rule=percent=100
 ```
 
-## 2. EC2 security group
+Do not create: external IPv4 addresses, `pd-balanced`/`pd-ssd` disks, snapshots
+(unbilled only for the default limits — check), or a NAT gateway.
 
-Inbound should be **80, 443, and 22 only**.
-
-Do **not** restrict 22 to your own IP: `deploy.yml` connects over SSH from
-GitHub-hosted runners, whose addresses rotate across a large published range, so
-a narrow source CIDR breaks continuous deployment. What protects port 22 here is
-key-only authentication — confirm it on the box with:
+## 1. Network: custom VPC with a dual-stack subnet
 
 ```bash
-sudo sshd -T | grep -E 'passwordauthentication|permitrootlogin'   # both: no
+gcloud compute networks create jobetl-vpc --subnet-mode=custom
+
+gcloud compute networks subnets create jobetl-use1 \
+  --network=jobetl-vpc \
+  --region=us-east1 \
+  --range=10.10.0.0/24 \
+  --stack-type=IPV4_IPV6 \
+  --ipv6-access-type=EXTERNAL
 ```
 
-Do this **before** step 4: Let's Encrypt validates over HTTP-01, which it serves
-on **port 80** and will not follow to another port. With 80 closed, `certbot`
-fails and there is no certificate for the TLS block to reference.
+- `--stack-type=IPV4_IPV6` + external IPv6 gives the subnet an IPv6 range that
+  instances can draw a public IPv6 address from.
+- The internal IPv4 range (`10.10.0.0/24`) is still needed: the metadata server,
+  DNS resolver and Docker daemon use it. It is internal, free, and not reachable
+  from the internet.
+- **Optional 200 GB egress:** GCP's `Standard` network tier includes 200 GB/month
+  of free egress (Premium's Always Free allowance is 1 GB). If your `gcloud`
+  accepts it, add `--ipv6-network-tier=STANDARD` to the subnet command; if it is
+  rejected for dual-stack, skip it — 1 GB/month is far more than this app needs
+  and overage is charged per GB, so watch the budget alert.
 
-Explicitly verify **3001 and 5432 are closed**. `.env` used to point at
-`13.60.24.63:5432`, so Postgres may still have a public ingress rule. From a
-machine outside AWS:
+## 2. Firewall: SSH from your IPv6 only
+
+GCP's implied IPv6 deny-ingress rule blocks everything by default. Open exactly
+one port, from your own prefix:
 
 ```bash
-nc -vz -w 5 jobetl.thedotfile.com 3001   # must fail
-nc -vz -w 5 jobetl.thedotfile.com 5432   # must fail
+# on your laptop: the global address, first 64 bits
+ip -6 addr show scope global
+
+gcloud compute firewall-rules create jobetl-ssh \
+  --network=jobetl-vpc \
+  --direction=INGRESS \
+  --action=ALLOW \
+  --rules=tcp:22 \
+  --source-ranges=2a02:xxxx:xxxx:xxxx::/64 \
+  --target-tags=jobetl
 ```
 
-## 3. Generate the dashboard password hash
+If your ISP rotates the prefix, use `--source-ranges=::/0` and rely on key-only
+auth (the default on Ubuntu images). **Never** open 80, 443, 3001 or 5432 —
+nothing needs them, and 5432 is backed by a password that lives in `.env`.
+
+## 3. Create the instance
 
 ```bash
+gcloud compute instances create jobetl \
+  --zone=us-east1-b \
+  --machine-type=e2-micro \
+  --image-family=ubuntu-2404-lts-amd64 \
+  --image-project=ubuntu-os-cloud \
+  --boot-disk-type=pd-standard \
+  --boot-disk-size=30GB \
+  --network-interface=subnet=jobetl-use1,stack-type=IPV4_IPV6,no-address \
+  --tags=jobetl
+```
+
+- `no-address` inside `--network-interface` is what suppresses the external IPv4.
+  It must be a *network-interface key*: the top-level `--no-address` flag is
+  mutually exclusive with `--network-interface`, so combining them fails.
+- `no-address` is the whole point: **no external IPv4**. That removes the
+  ~$3.65/month address charge and is why `nofluffjobs` is disabled (it is the
+  only IPv4-only source).
+- `--boot-disk-type=pd-standard --boot-disk-size=30GB` is the Always Free
+  allowance. `pd-balanced` is billed (~$3/month) and is not covered.
+- Ubuntu is required: IPv6-only/dual-stack external IPv6 images are supported
+  for Ubuntu and Debian only.
+
+Verify both addresses before going further:
+
+```bash
+INSTANCE=jobetl; ZONE=us-east1-b
+
+# must print a global IPv6 (2a00:... / 2600:...)
+gcloud compute instances describe $INSTANCE --zone=$ZONE \
+  --format='value(networkInterfaces[0].ipv6AccessConfigs[0].externalIpv6)'
+
+# must print nothing
+gcloud compute instances describe $INSTANCE --zone=$ZONE \
+  --format='value(networkInterfaces[0].accessConfigs[0].natIP)'
+```
+
+SSH needs a key for the `ubuntu` user before the direct command can work — the
+image does not accept passwords. If you have not already put a key in project
+metadata, add yours now:
+
+```bash
+gcloud compute instances add-metadata jobetl \
+  --zone=us-east1-b \
+  --metadata-from-file ssh-keys=/dev/stdin <<EOF
+ubuntu:$(cat ~/.ssh/id_ed25519.pub)
+EOF
+```
+
+Then:
+
+```bash
+# direct over IPv6 (needs the firewall rule from step 2)
+ssh -6 ubuntu@<ipv6-address>
+
+# or via IAP — but IAP needs its own firewall rule, see below
+gcloud compute ssh jobetl --zone=us-east1-b --tunnel-through-iap
+```
+
+If you want IAP as a fallback, it needs a rule for Google's forwarding range,
+because IAP dials the instance's *internal* IPv4:
+
+```bash
+gcloud compute firewall-rules create jobetl-iap-ssh \
+  --network=jobetl-vpc \
+  --direction=INGRESS \
+  --action=ALLOW \
+  --rules=tcp:22 \
+  --source-ranges=35.235.240.0/20 \
+  --target-tags=jobetl
+
+# IAP also requires permissions on the operator, not just network access
+gcloud projects add-iam-policy-binding <PROJECT_ID> \
+  --member=user:you@example.com \
+  --role=roles/iap.tunnelResourceAccessor
+gcloud projects add-iam-policy-binding <PROJECT_ID> \
+  --member=user:you@example.com \
+  --role=roles/compute.osAdminLogin
+```
+
+> If you would rather not open 22 to `35.235.240.0/20`, skip IAP and rely on
+> direct IPv6 SSH. Do one of the two, not both by default.
+
+## 4. First boot: swap, packages, Node, Docker
+
+The machine has 1 GB of RAM and roughly 0.25 vCPU of sustained burst headroom,
+and `npm ci` + `tsup` + `vite build` run **on this box**. Swap is not optional.
+
+```bash
+# 2 GB swap, persistent
+sudo fallocate -l 2G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+free -h    # expect ~1.9Gi swap
+
+sudo apt-get update && sudo apt-get upgrade -y
+
+# Node 24 from NodeSource: a system node is on cron's PATH, an nvm one is not.
+curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
+sudo apt-get install -y nodejs git nginx acl fail2ban
+
+sudo apt-get install -y docker.io docker-compose-v2
+sudo usermod -aG docker ubuntu     # log out and back in for this to apply
+sudo npm install -g pm2
+```
+
+Confirm outbound IPv6 works before blaming the app for anything:
+
+```bash
+curl -6 -fsS https://www.cloudflare.com/cdn-cgi/trace | head -3
+curl -4 -m 5 -fsS https://example.com || echo "no IPv4 egress (expected)"
+```
+
+The second command failing is correct and intended.
+
+## 5. Clone, configure, build
+
+**`github.com` has no AAAA record, so this host cannot clone or fetch from
+GitHub at all.** The pull-deploy model therefore needs a dual-stack git remote:
+
+1. In GitHub, enable the mirror workflow: create an empty repo on a dual-stack
+   host (Codeberg and GitLab both publish AAAA records), add a write deploy key
+   there, put the private key in the repository secret `MIRROR_SSH_KEY`, and set
+   the repository variable `MIRROR_REMOTE`, e.g.
+   `git@codeberg.org:dandrok/jobetl.git`.
+   **`MIRROR_HOST_KEY` is required** (the workflow fails without it): a complete
+   `known_hosts` line for the mirror host, verified out of band. Fetch it once on
+   a machine you trust and check the fingerprint against the host's published
+   key before pasting:
+
+   ```bash
+   ssh-keyscan -t ed25519 codeberg.org 2>/dev/null | tee /tmp/cb.key
+   ssh-keygen -lf /tmp/cb.key      # compare with Codeberg's published fingerprint
+   ```
+
+   Paste the single line from `/tmp/cb.key` into the variable. The workflow
+   deliberately does **not** fall back to scanning: `ssh-keyscan` retrieves the
+   key over the same connection it is supposed to authenticate.
+2. Run the mirror workflow **once, manually** (Actions → *Mirror to a dual-stack
+   remote* → *Run workflow*) and wait for it to succeed. Setting the secret and
+   variable does not trigger it, and an empty mirror cannot be cloned.
+3. Every later push to `master` force-pushes the same SHAs there
+   (`.github/workflows/mirror.yml`). Because SHAs are preserved,
+   `.deploy-state` on the VM stays meaningful. The workflow always publishes
+   `origin/master`, so a manual dispatch on another branch cannot publish that
+   branch by accident.
+
+Then clone **from the mirror**, with a read-only deploy key. Pin the host key
+first — the first clone would otherwise trust whatever key answers:
+
+```bash
+ssh-keyscan -t ed25519 codeberg.org 2>/dev/null >> ~/.ssh/known_hosts
+# verify before trusting: ssh-keygen -lf ~/.ssh/known_hosts | grep codeberg
+
+ssh-keygen -t ed25519 -C jobetl-deploy -f ~/.ssh/jobetl_deploy -N ''
+cat ~/.ssh/jobetl_deploy.pub
+# → add it on the mirror host as a read-only deploy key
+
+cat >> ~/.ssh/config <<'EOF'
+Host codeberg.org
+  IdentityFile ~/.ssh/jobetl_deploy
+  IdentitiesOnly yes
+EOF
+
+git clone git@codeberg.org:dandrok/jobetl.git ~/jobetl
+cd ~/jobetl
+git remote -v      # origin must be the mirror, not github.com
+```
+
+If you would rather not run a mirror, the alternative is a public IPv4 on the
+VM ($3.65/month, step 3 without `--no-address`) — see the limitations table.
+
+**Stage the secrets from AWS first.** The three `scp` commands at the start of
+step 6 pull `jobetl-*.dump`, `cv.md`, `cv-ai.md` and `.env` down to your laptop;
+run those before continuing, so you have `env.from-aws` to copy values from.
+
+Then `.env` (never committed — it holds `DASHBOARD_PASSWORD_HASH` and API keys):
+
+```bash
+cp .env.example .env
+npm ci --no-audit --no-fund
+
+# Argon2id digest for the dashboard login. Single quotes are required in .env:
+# the digest contains '$'. Paste the printed line into .env.
 npm run hash:password
 ```
 
-The prompt does not echo. It prints a `DASHBOARD_PASSWORD_HASH='...'` line for
-`.env` on the EC2 box. **Single quotes are required** — the Argon2 digest
-contains `$`, which the shell and some dotenv parsers would otherwise expand.
+**Fill in `.env` before `docker compose up`, not after.** The Postgres volume
+bakes `POSTGRES_PASSWORD` on first initialisation; changing it later leaves the
+container expecting the old password and every connection fails. Required:
 
-This uses Argon2id at OWASP-minimum cost (m=19 MiB, t=2, p=1) rather than the
-library default of m=64 MiB, p=4. `argon2.verify()` reads its cost parameters
-from the stored digest, so an old hash keeps its old cost until regenerated —
-the server logs a warning at boot if it detects one.
+- `POSTGRES_PASSWORD` — a real password, and the same one inside `DATABASE_URL`
+- `DEEPSEEK_API_KEY`, `DASHBOARD_PASSWORD_HASH` — the app will start without
+  them and simply never scrape, score or email
+- `JINA_API_KEY`, `RESEND_API_KEY`/`SENDER_EMAIL`/`RECIPIENT_EMAIL`, and
+  `NOTION_TOKEN`/`NOTION_DATABASE_ID` if you use those features
 
-## 4. nginx
-
-```bash
-sudo apt install nginx certbot python3-certbot-nginx
-```
-
-### 4a. Bootstrap over HTTP first
-
-The hardened config below references certificate files that do not exist yet, so
-installing it first makes `nginx -t` fail. Start with a minimal HTTP-only block
-so certbot has a server to attach to.
-
-`/etc/nginx/sites-available/jobetl`:
-
-```nginx
-server {
-    listen 80;
-    listen [::]:80;
-    server_name jobetl.thedotfile.com;
-    root /home/ubuntu/jobetl/ui/dist;
-    index index.html;
-    location / { try_files $uri $uri/ /index.html; }
-}
-```
+The AWS `.env` also contains a `DATABASE_URL` pointing at the old host — keep
+the host `127.0.0.1:5432` and change only the credentials.
 
 ```bash
-sudo ln -s /etc/nginx/sites-available/jobetl /etc/nginx/sites-enabled/
+# verify the important ones are set before starting anything
+grep -E '^(DATABASE_URL|POSTGRES_PASSWORD|DEEPSEEK_API_KEY|DASHBOARD_PASSWORD_HASH)=' .env \
+  | sed 's/=.*/=<set>/'
+
+docker compose up -d          # postgres on 127.0.0.1:5432 only
+npm run db:migrate
+npm run build
+npm run build:ui
+```
+
+**Before starting the API, fill in `.env`.** `.env.example` leaves every key
+empty, and the app starts happily with empty values — it will simply never
+scrape, score or email. The AWS `.env` is staged on your laptop as
+`env.from-aws` in step 6; copy the values across by hand (the AWS file also
+contains a `DATABASE_URL` pointing at the old host, which must not be carried
+over), then confirm:
+
+```bash
+grep -E '^(DATABASE_URL|DEEPSEEK_API_KEY|DASHBOARD_PASSWORD_HASH)=' .env | sed 's/=.*/=<set>/'
+```
+
+Then start and verify:
+
+```bash
+npx pm2 start ecosystem.config.cjs --env production
+
+# survive a reboot: pm2's process list is not persistent by default
+npx pm2 startup systemd -u ubuntu --hp /home/ubuntu
+# → run the sudo command it prints, then:
+npx pm2 save
+systemctl is-enabled pm2-ubuntu    # enabled
+
+# the API must answer on loopback (401 without a session is correct)
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3001/api/jobs
+```
+
+`ecosystem.config.cjs` runs `dist/cli.js serve`, not `tsx src/cli.ts serve`: the
+dev runner costs ~100 MB of extra RSS on a machine that has 1 GB.
+
+The `cv.md` / `cv-ai.md` files (gitignored, PII) are staged through your laptop
+in step 6 — this host cannot reach the old box, and the old box has no IPv6.
+
+## 6. Copy the data from AWS
+
+There is no direct IPv6 route between the two hosts, so stage the dump through
+your laptop.
+
+**Freeze AWS writes first.** Anything written after this snapshot and before the
+AWS stop in section 11 is never copied and is lost on termination. Removing the
+cron entry does not stop a scrape that is already running, and the dashboard can
+still accept status changes, so all three steps are required:
+
+```bash
+# --- on the AWS box: make it read-only before dumping ---
+crontab -l > ~/aws-crontab.bak              # keep this: rollback needs it back
+crontab -l | grep -v 'cli.js scrape' | crontab -
+npx pm2 stop jobetl-api                     # closes the dashboard, stops status writes
+
+# a scrape may already be mid-flight; wait for it rather than racing it
+while pgrep -f 'cli.js scrape' >/dev/null; do
+  echo "waiting for an in-flight scrape to finish"; sleep 10
+done
+```
+
+```bash
+# --- on the AWS box: snapshot ---
+docker exec jobetl-postgres pg_dump -U jobetl_user -Fc jobetl \
+  > ~/jobetl-$(date +%F).dump
+docker exec jobetl-postgres psql -U jobetl_user -d jobetl \
+  -c 'select count(*) as jobs from jobs;'   # record this number
+
+# --- on your laptop: pull from AWS (IPv4), push to GCP (IPv6) ---
+scp ubuntu@<ec2-ip>:~/jobetl-*.dump .
+scp ubuntu@<ec2-ip>:~/jobetl/cv.md .
+scp ubuntu@<ec2-ip>:~/jobetl/cv-ai.md .
+scp ubuntu@<ec2-ip>:~/jobetl/.env ./env.from-aws     # secrets: diff, never commit
+
+# IPv6 destinations MUST be bracketed, or scp reads the colons as a path
+# separator and the copy silently goes to the wrong place.
+scp jobetl-*.dump cv.md cv-ai.md 'ubuntu@[<gcp-ipv6>]:~/'
+
+# --- on the GCP box ---
+mv ~/cv.md ~/cv-ai.md ~/jobetl/
+
+# Resolve the dump to one path first: a glob as a stdin redirect target is an
+# "ambiguous redirect" the moment two dumps are present.
+dump="$(ls -1t ~/jobetl-*.dump | head -1)"
+echo "restoring $dump"
+
+docker exec -i jobetl-postgres pg_restore -U jobetl_user -d jobetl \
+  --clean --if-exists --no-owner < "$dump"
+
+# The AWS dump carries AWS's schema. If this checkout is newer, that is a
+# downgrade: --clean replaced the already-migrated tables with older ones. Always
+# migrate after restoring, before any traffic.
+npm run db:migrate
+
+docker exec jobetl-postgres psql -U jobetl_user -d jobetl \
+  -c 'select count(*) as jobs from jobs;'   # must equal the number from AWS
+```
+
+**Keep the GCP scrape cron disabled until section 11 passes.** If GCP starts
+scraping now, the counts diverge and a later re-restore would overwrite the new
+rows.
+
+The GCP host has no IPv4 egress and the AWS box has no IPv6 address, so **every
+transfer from AWS goes through the laptop** — including the CV briefs and
+`.env`, which is why they are staged above rather than `scp`-ed host to host.
+
+`pg_restore --clean --if-exists` drops and recreates the migrated tables, which
+is safe on an empty database and makes the step re-runnable.
+
+## 7. nginx on loopback only
+
+```bash
+sudo cp ~/jobetl/ops/nginx/jobetl-loopback.conf /etc/nginx/sites-available/jobetl
+sudo ln -sf /etc/nginx/sites-available/jobetl /etc/nginx/sites-enabled/jobetl
+sudo rm -f /etc/nginx/sites-enabled/default   # stops the 0.0.0.0:80 listener
+
+# www-data must be able to walk to the bundle but not read the source
+sudo setfacl -m u:www-data:x /home/ubuntu /home/ubuntu/jobetl /home/ubuntu/jobetl/ui
+sudo setfacl -R -m u:www-data:rX /home/ubuntu/jobetl/ui/dist
+sudo setfacl -R -d -m u:www-data:rX /home/ubuntu/jobetl/ui/dist
+
 sudo nginx -t && sudo systemctl reload nginx
-sudo certbot --nginx -d jobetl.thedotfile.com
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/    # 200
+ss -ltnp | grep -E ':80|:443|:8080|:3001|:5432'                    # all 127.0.0.1
 ```
 
-Certbot obtains the certificate and rewrites this file to add a TLS server
-block. Certbot installs its own renewal timer; confirm with
-`systemctl list-timers | grep certbot`.
+The nginx config deliberately drops HSTS (meaningless over loopback HTTP) and
+keeps the CSP, `X-Frame-Options`, `nosniff` and the login throttle.
 
-### 4b. Replace with the hardened config
+## 8. Access from your laptop
 
-Now that `/etc/letsencrypt/live/jobetl.thedotfile.com/` exists, replace the file
-with the full version — this is what actually adds the API proxy, the security
-headers and the login throttle:
-
-```nginx
-# Login throttle. Defence in depth in front of the app's own per-IP limiter,
-# so most abuse never reaches Node.
-limit_req_zone $binary_remote_addr zone=jobetl_login:10m rate=10r/m;
-
-server {
-    listen 80;
-    listen [::]:80;
-    server_name jobetl.thedotfile.com;
-
-    location /.well-known/acme-challenge/ { root /var/www/html; }
-    location / { return 301 https://$host$request_uri; }
-}
-
-server {
-    # `listen ... http2` is the portable form. The standalone `http2 on;`
-    # directive only exists from nginx 1.25.1; Ubuntu 24.04 ships 1.24 and
-    # rejects it with `unknown directive "http2"`. Check with `nginx -v`.
-    listen 443 ssl http2;
-    listen [::]:443 ssl http2;
-    server_name jobetl.thedotfile.com;
-
-    ssl_certificate     /etc/letsencrypt/live/jobetl.thedotfile.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/jobetl.thedotfile.com/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-
-    # NOTE: add_header does not merge across levels. If you add an add_header to
-    # any location block below, you must repeat every one of these inside it or
-    # they are silently dropped for that location.
-    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
-    add_header X-Content-Type-Options    "nosniff" always;
-    add_header X-Frame-Options           "DENY" always;
-    add_header Referrer-Policy           "strict-origin-when-cross-origin" always;
-    add_header Permissions-Policy        "geolocation=(), camera=(), microphone=()" always;
-    add_header Content-Security-Policy   "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
-
-    # Adjust the path if the checkout is not under /home/ubuntu.
-    root  /home/ubuntu/jobetl/ui/dist;
-    index index.html;
-
-    client_max_body_size 128k;
-    server_tokens off;
-
-    location / {
-        try_files $uri $uri/ /index.html;
-    }
-
-    location = /api/login {
-        limit_req      zone=jobetl_login burst=5 nodelay;
-        limit_req_status 429;
-
-        proxy_pass         http://127.0.0.1:3001;
-        proxy_http_version 1.1;
-        proxy_set_header   Host              $host;
-        proxy_set_header   X-Real-IP         $remote_addr;
-        proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header   X-Forwarded-Proto $scheme;
-    }
-
-    location /api/ {
-        proxy_pass         http://127.0.0.1:3001;
-        proxy_http_version 1.1;
-        proxy_set_header   Host              $host;
-        proxy_set_header   X-Real-IP         $remote_addr;
-        proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header   X-Forwarded-Proto $scheme;
-    }
-}
-```
-
-`X-Real-IP` is what the app's rate limiter keys on, and `TRUST_PROXY=true` (set
-in `ecosystem.config.cjs`) is what makes it trust that header. Both are
-required: without the header every visitor shares one bucket, and without
-`TRUST_PROXY` the header is ignored.
-
-nginx runs as `www-data` and must be able to traverse into the web root, or
-static files 403. Grant that to the nginx user specifically with an ACL rather
-than `chmod o+x`, which would open the home directory to every local account:
-
-First make sure the web root actually exists. Step 5's deploy builds it, but on
-a first-time setup nginx is configured before that runs, and `setfacl` fails on
-a missing path. Do not substitute `mkdir -p`: an empty root satisfies the ACL
-command while leaving the site serving 404s.
+Both tunnels in one command:
 
 ```bash
-cd ~/jobetl && npm run build:ui
+ssh -N \
+  -L 8080:127.0.0.1:8080 \
+  -L 5433:127.0.0.1:5432 \
+  ubuntu@<gcp-ipv6>
 ```
 
-Then apply the permissions. Chained with `&&` so a failed ACL never reaches the
-nginx reload. (Avoid `set -euo pipefail` here: pasted into an interactive SSH
-shell it persists, and the next command returning non-zero closes your session.)
+- **Dashboard:** <http://localhost:8080> — the `Secure` session cookie still sets,
+  because browsers treat `http://localhost` as a secure context.
+- **Database:** in a second terminal:
 
 ```bash
-sudo apt install -y acl &&
-  # Traverse only (x, not r) down to the web root. www-data must walk the path
-  # but has no business reading App.svelte, components/ or tsconfig.json.
-  sudo setfacl -m u:www-data:x \
-    /home/ubuntu /home/ubuntu/jobetl /home/ubuntu/jobetl/ui &&
-  # Read access to the published bundle only.
-  sudo setfacl -R -m u:www-data:rX /home/ubuntu/jobetl/ui/dist &&
-  # Default ACL so files written by the next `npm run build:ui` inherit it.
-  # Vite empties dist rather than replacing it (the directory keeps its inode),
-  # so this survives deploys and does not need reapplying.
-  sudo setfacl -R -d -m u:www-data:rX /home/ubuntu/jobetl/ui/dist &&
-  sudo nginx -t &&
-  sudo systemctl reload nginx
+DATABASE_URL='postgres://jobetl_user:PASSWORD@127.0.0.1:5433/jobetl' npm run db:studio
+# → http://127.0.0.1:4983  (Drizzle Studio: table browser, row edits, SQL)
 ```
 
-If `nginx -t` fails with *"Address family not supported by protocol"*, the host
-has IPv6 disabled at the kernel level — drop the two `listen [::]:...` lines. The
-Cloudflare record above is IPv4-only (`A`, not `AAAA`), so nothing reaches the
-box over IPv6 either way, and the security group needs no `::/0` entry.
+`db:studio` binds `127.0.0.1` so the studio UI is never reachable from your LAN.
+Port 4983 is drizzle-kit's default; the dashboard is on 8080 through nginx.
 
-Confirm the account name first if the distro differs — `ps -o user= -C nginx`
-lists the worker user. Verify the result with `sudo -u www-data stat
-/home/ubuntu/jobetl/ui/dist/index.html`.
-
-If you would rather keep the home directory entirely closed, the alternative is
-to publish the bundle outside it — `rsync ui/dist/ /var/www/jobetl/` as a deploy
-step, with `root /var/www/jobetl;` in the vhost.
-
-## 5. Deploy
-
-`.github/workflows/deploy.yml` runs on every push to `master` and now builds the
-UI as well as the backend (`npm run build:ui`) — without that step `ui/dist`
-never exists on the server and nginx has nothing to serve.
-
-## 6. Verify
+## 9. Cron: pull-deploy and scrape
 
 ```bash
-# TLS + security headers
-curl -sI https://jobetl.thedotfile.com | grep -iE 'strict-transport|x-frame|x-content|content-security'
-
-# Unauthenticated API is denied
-curl -s -o /dev/null -w '%{http_code}\n' https://jobetl.thedotfile.com/api/jobs   # 401
-
-# Node is not directly reachable
-curl -m 5 http://<ec2-ip>:3001/api/jobs                                          # must time out
-
-# Login works and sets a Secure cookie
-curl -si -X POST https://jobetl.thedotfile.com/api/login \
-  -H 'Content-Type: application/json' -d '{"password":"..."}' | grep -i set-cookie
+crontab -e      # paste the contents of ops/crontab.example
 ```
 
-The cookie must show `HttpOnly`, `SameSite=Strict` and `Secure`.
+Two entries:
 
-## Operational notes
+- `*/5 * * * * scripts/pull-deploy.sh` — fetches `origin/master`, exits silently
+  when nothing moved, otherwise `git reset --hard`, `npm ci` **only when the
+  installed lockfile hash differs** from the target, migrations, build, then a
+  readiness check before the revision is recorded.
+- `0 11,19 * * * ... node dist/cli.js scrape` — the compiled bundle, not
+  `tsx`/`npm run dev`, holding the same `flock` as the deploy so a rebuild can
+  never swap source mid-run.
 
-- **Sessions are in-memory.** Any restart or `pm2 reload` logs you out. This is
-  deliberate for a single-user dashboard; `SessionStore` is a class so a
-  Postgres-backed implementation is a one-file swap.
-- **Peak login memory is `UV_THREADPOOL_SIZE` x Argon2 `memoryCost`.** The
-  native binding runs on libuv's threadpool, which caps real concurrency
-  regardless of request volume. Measured at 50 concurrent login requests:
+**Install only the deploy line now.** Add the scrape line at cutover
+(section 11b): until the data restore is verified, a GCP scrape makes the counts
+diverge and would be overwritten by any re-restore.
 
-  | Argon2 memoryCost | threadpool | peak RSS above baseline |
-  |---|---|---|
-  | 64 MiB (old default) | 4 | ~258 MB |
-  | 19 MiB (current)     | 4 | ~77 MB  |
-  | 19 MiB               | 16 | ~400 MB |
+Verify the deploy line:
 
-  The old defaults exceeded the former 250 MB `max_memory_restart`, so a burst
-  of unauthenticated logins could force a PM2 restart loop. Both `UV_THREADPOOL_SIZE`
-  and the Argon2 parameters are now pinned. **Do not raise `UV_THREADPOOL_SIZE`
-  without re-checking this table** — it multiplies peak login memory directly.
-- **`PasswordVerifier` bounds the request queue**, returning `503` under burst
-  rather than accumulating pending work. It does not reduce the peak above.
-- **Rate limiting resets on restart**, since it is also in-memory. The nginx
-  `limit_req` zone is unaffected and keeps working.
+```bash
+tail -f ~/jobetl/logs/deploy.log
+sudo systemctl status cron
+npx pm2 logs jobetl-api --lines 50
+```
+
+## 10. Backups
+
+The database now lives on a free-tier VM with no snapshot budget, so dump it
+nightly with `ops/backup-db.sh` and move the result off the host:
+
+```bash
+# crontab
+15 3 * * * /home/ubuntu/jobetl/ops/backup-db.sh >> /home/ubuntu/jobetl/logs/backup.log 2>&1
+```
+
+The script refuses to publish an empty or corrupt archive, writes to a temp file
+and only then moves it into place, and runs 14-day retention **after** a
+successful publish. A failing `docker exec` therefore cannot shrink your backup
+set — the usual `pg_dump | gzip > f && find … -delete` one-liner can, because
+`gzip` exits 0 on empty input.
+
+Then copy the newest file offsite (Backblaze B2 / Cloudflare R2 free tier via
+`rclone`). An always-free VM has no durability guarantee and no SLA.
+
+## 11. Cut over, verify, then retire AWS
+
+The GCP scrape cron is still disabled (section 6 told you to keep it off). This is
+the only point where GCP may start writing, and it happens **after** the restore
+is verified — so a re-restore can never overwrite new GCP rows.
+
+### 11a. Verify before GCP writes anything
+
+- [ ] `count(*)` equals the number you recorded on AWS in section 6
+- [ ] `npm run db:migrate` ran after the restore and reported no errors
+- [ ] Dashboard loads over the tunnel and login works
+- [ ] `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3001/api/jobs` → `401`
+- [ ] `npx pm2 status` → `jobetl-api` **online**
+- [ ] `pull-deploy.sh` picks up a commit: push a trivial commit, watch
+      `~/jobetl/logs/deploy.log`, confirm `.deploy-state` advances
+- [ ] no `nofluffjobs` entries in the log (it is disabled — it should be absent)
+
+### 11b. Enable GCP scraping, then run it twice
+
+```bash
+crontab -e     # add the scrape line from ops/crontab.example
+# or run one immediately, serially with any deploy:
+cd ~/jobetl && flock -w 3600 .deploy.lock node dist/cli.js scrape
+```
+
+- [ ] two runs completed: `grep -c "matches" ~/jobetl/logs/crawler.log`
+- [ ] email digest arrived (Resend works over IPv6)
+- [ ] `count(*)` is **greater than or equal to** the AWS figure. It will not be
+      equal once GCP has scraped, and that is correct: only jobs GCP has never
+      seen are added, and the count also changes as listings expire upstream.
+
+### 11c. Re-restore, only if AWS accepted writes after the dump
+
+If a scrape or a dashboard edit landed on AWS after section 6 (you will know
+because you skipped the freeze, or the count moved), the clean sequence is: stop
+GCP writes, re-dump AWS, restore, migrate, verify. **`--clean` replaces the
+tables, so anything GCP wrote in the meantime is destroyed** — do this before
+11b, or accept the loss:
+
+```bash
+# on GCP: stop writes first
+crontab -l | grep -v 'cli.js scrape' | crontab -
+npx pm2 stop jobetl-api
+# then repeat section 6's dump -> scp -> pg_restore -> db:migrate, and re-enable
+crontab -e && npx pm2 start ecosystem.config.cjs --env production
+```
+
+### 11d. Retire AWS
+
+Run the verified setup for **3–5 days** before deleting anything.
+
+```bash
+# --- AWS teardown, in this order ---
+aws ec2 stop-instances --instance-ids <id>          # keep as a fallback for a few days
+aws ec2 create-snapshot --volume-id <vol-id> --description "jobetl pre-GCP"
+aws ec2 describe-snapshots --snapshot-ids <snap-id> --query 'Snapshots[0].State'
+aws ec2 terminate-instances --instance-ids <id>
+# release the Elastic IP: this is what stops the $3.65/mo charge
+aws ec2 release-address --allocation-id <alloc-id>
+# confirm the EBS volume is gone (terminate deletes it only if DeleteOnTermination)
+aws ec2 describe-volumes --filters Name=status,Values=available
+```
+
+Stopping an instance does **not** stop storage or Elastic IP billing; only
+terminating the instance and releasing the address do.
+
+### 11e. Rollback
+
+The AWS box is stopped, its scrape cron is removed, and its API is stopped. All
+three must be restored, and the data policy is one-way unless you dump GCP first:
+
+```bash
+# --- rollback ---
+aws ec2 start-instances --instance-ids <id>
+
+# on the AWS box: put the cron back (saved in section 6) and start the API
+crontab ~/aws-crontab.bak
+npx pm2 start ecosystem.config.cjs --env production
+```
+
+**Any status change or scrape made on GCP during validation is lost on rollback**
+— it only exists in the GCP database. If you need it, dump GCP first and restore
+it into AWS before switching over:
+
+```bash
+# on GCP
+docker exec jobetl-postgres pg_dump -U jobetl_user -Fc jobetl > ~/gcp-rollback.dump
+# laptop: scp it across, then on AWS
+docker exec -i jobetl-postgres pg_restore -U jobetl_user -d jobetl \
+  --clean --if-exists --no-owner < ~/gcp-rollback.dump
+```
+
+Decide before you start: while validating, treat **GCP as the only place you
+touch statuses**, so a rollback costs you nothing. Scraped jobs can always be
+re-fetched; a manual `applied` flag cannot.
+
+## Known limitations of this setup
+
+| Limitation | Consequence |
+|---|---|
+| **No IPv4 egress, and `github.com` has no AAAA record** | The host cannot clone or fetch from GitHub. Deployment requires a dual-stack mirror (Codeberg/GitLab via `.github/workflows/mirror.yml`) or a public IPv4. This is the main reason to reconsider the $0 target. |
+| No IPv4 egress at all | `nofluffjobs` is disabled in `src/core/config.ts` (it is the only source without AAAA). Re-enabling needs a public IPv4 ($3.65/mo), Cloud NAT (~$32/mo), or a WARP SOCKS5 proxy for that one fetcher. |
+| No public web | The dashboard is SSH-tunnel only. No phone access unless your phone has IPv6 and an SSH client. |
+| e2-micro (~0.25 vCPU sustained) | Builds take minutes. Swap is required; builds run on the host because Actions cannot ship artifacts to an IPv6-only box. |
+| 1 GB/month egress (Premium) | Fine for requests and JSON. Pulling a `pg_dump` off the box counts as egress — a 100 MB dump is 10% of the month. Use Standard tier (200 GB) if you dump often. |
+| No SLA, ephemeral IPv6 | The address is stable while the VM exists but is not reserved. Nothing depends on it (no DNS), so this is acceptable. |
+| In-memory sessions | `pm2 reload` logs you out. Unchanged from before. |
+
+See **11e. Rollback** above for the actual procedure: the AWS crontab and API
+were stopped in section 6, so both must be restored, and any GCP-side status
+changes are lost unless you dump GCP first.

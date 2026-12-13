@@ -17,3 +17,10 @@ GEMINI.md
 AGENTS.md
 backend-node-auth.md
 cv-ai.md
+logs/
+.deploy.lock
+.deploy-state
+.deps-state
+dist.prev
+ui/dist.prev
+node_modules.prev
