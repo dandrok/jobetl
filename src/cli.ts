@@ -13,6 +13,7 @@ import { NotionSyncProgressReporter } from "@notion/progress-reporter";
 import { syncJobsToNotion } from "@notion/sync";
 import { importJobsFromNotion } from "@notion/import";
 import { PostgresJobRepository } from "@storage/postgres-job-repository";
+import { flushTraces, startTracing } from "@core/tracing";
 import { startServer } from "@server/index";
 
 async function main(): Promise<void> {
@@ -217,8 +218,18 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error);
-  console.error(message);
-  process.exitCode = 1;
-});
+async function entry(): Promise<void> {
+  try {
+    await startTracing();
+    await main();
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(message);
+    process.exitCode = 1;
+  } finally {
+    // Traces ship in batches; exiting before the flush drops the last one.
+    await flushTraces();
+  }
+}
+
+void entry();

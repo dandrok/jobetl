@@ -93,8 +93,58 @@ Optional:
 - `JINA_API_KEY`: Bearer token for Jina Reader. If omitted or exhausted, the pipeline falls back to Jina's keyless tier and then to the local Cheerio extractor.
 - `RESEND_API_KEY`, `SENDER_EMAIL`, `RECIPIENT_EMAIL`: When configured, dispatches a consolidated HTML digest across all enabled profiles. Features daily heartbeat delivery (even on 0 matches) with an embedded Scraper Health Monitor widget.
 - `NOTION_TOKEN`, `NOTION_DATABASE_ID`: Required only if using Notion bi-directional synchronization.
+- `LANGFUSE_TRACING`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL`: Optional
+  Langfuse tracing for scoring calls. Nothing is traced unless `LANGFUSE_TRACING=true` and both
+  keys are present.
 
 ---
+
+### LLM tracing (optional)
+
+`src/core/tracing.ts` starts an OpenTelemetry tracer provider with Langfuse's span processor and
+registers the AI SDK 7 integration (`registerTelemetry` + `LangfuseVercelAiSdkIntegration`) once
+per CLI invocation, so every `generateObject` scoring call lands in Langfuse as a trace — prompt,
+output, tokens and latency — without the matcher importing anything tracing-aware.
+
+Traces go to a **local** Langfuse stack, not Langfuse Cloud. Start it once (six containers:
+web, worker, Postgres, ClickHouse, Redis, MinIO) and wait for the UI before scraping — events
+sent before ingestion is ready are dropped:
+
+```bash
+npm run langfuse:start   # docker compose -f docker-compose.langfuse.yml up -d
+open http://localhost:3100   # admin@jobetl.local / jobetl-langfuse
+```
+
+The stack provisions the project and its API keys on first boot, matching `.env.example`:
+
+```env
+LANGFUSE_TRACING=true
+LANGFUSE_PUBLIC_KEY=pk-lf-jobetl-local
+LANGFUSE_SECRET_KEY=sk-lf-jobetl-local
+LANGFUSE_BASE_URL=http://localhost:3100
+```
+
+Then `npm run dev -- --profile ai` and watch the traces appear in the UI. To point at Langfuse
+Cloud instead, set `LANGFUSE_BASE_URL=https://cloud.langfuse.com` and use that project's keys.
+
+Two things to keep in mind:
+
+- **Runtime:** the Langfuse SDK needs Node.js 22+, which is what `package.json` now declares
+  (`engines`). The older trace-free path still runs anywhere the rest of the pipeline runs.
+- **Volume:** one trace per scored offer, all local, so there is no free-tier budget to watch.
+  Leave `LANGFUSE_TRACING` off in `.github/workflows` anyway — spans only help while debugging
+  matching, and the CI runner has no collector to talk to.
+- **Flush:** spans ship in batches. `cli.ts` awaits `flushTraces()` in a `finally`, because a CLI
+  that exits right after its last score drops the pending batch. `npm run langfuse:stop` keeps
+  the volumes, `docker compose -f docker-compose.langfuse.yml down -v` wipes them.
+
+A misconfigured setup fails soft: `LANGFUSE_TRACING=true` without both keys logs a warning and
+runs untraced rather than failing a run that already paid for Jina fetches and DeepSeek scores.
+The same holds when the exporter itself refuses to start.
+
+`@opentelemetry/api` is pinned to exactly `1.9.0`: Langfuse's OTLP exporter peer range stops below
+that, and `@opentelemetry/sdk-node` is held on the `0.223.x` line so the bundled OTLP exporter
+stays inside the same range. Bump them together, not one at a time.
 
 ## Quick Setup
 
