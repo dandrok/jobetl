@@ -606,8 +606,6 @@ re-fetched; a manual `applied` flag cannot.
 | No SLA, ephemeral IPv6 | The address is stable while the VM exists but is not reserved. Nothing depends on it (no DNS), so this is acceptable. |
 | In-memory sessions | `pm2 reload` logs you out. Unchanged from before. |
 
-## Rollback
-
-The AWS box stays stopped-but-present until the checklist above passes. To roll
-back, start it and point your tunnel at it; nothing on the GCP side is
-authoritative until you terminate AWS.
+See **11e. Rollback** above for the actual procedure: the AWS crontab and API
+were stopped in section 6, so both must be restored, and any GCP-side status
+changes are lost unless you dump GCP first.

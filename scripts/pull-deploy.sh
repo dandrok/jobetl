@@ -9,9 +9,11 @@
 #
 # Design notes:
 #   - One lock, shared with the scrape cron, so `git reset --hard` never swaps
-#     source underneath a running pipeline run.
-#   - `npm ci` only when package-lock.json changed between the two commits; a
-#     full reinstall on a 1 GB e2-micro is minutes of CPU you don't need.
+#     source underneath a running pipeline run. The fd is closed before pm2 so a
+#     long-lived daemon cannot inherit and hold it.
+#   - Revisions are tracked by what actually succeeded: `.deploy-state` holds the
+#     last deployed revision, `.deps-state` the installed lockfile hash. Both are
+#     written only after the step they describe succeeded, so a failure retries.
 #   - Builds happen on the host because Actions cannot ship an artifact here.
 #     That needs swap: see deployment.md.
 #
@@ -63,7 +65,7 @@ on_error() {
     # LINENO inside a trap reports the trap's own line, so use the caller frame.
     local line="${BASH_LINENO[0]}"
     log "FAILED (exit ${code}) at line ${line}; tree is at $(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
-    log "pm2 was NOT reloaded, so the previous process is still serving. Inspect, then re-run."
+    log "the revision was NOT recorded, so the next tick retries. Check 'pm2 status' and logs/deploy.log."
     exit "$code"
 }
 trap on_error ERR
