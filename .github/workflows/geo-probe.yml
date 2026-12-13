@@ -9,10 +9,11 @@ name: Geo & Network Probe
 #      IPv6-only host can still receive SSH deploys).
 #   3. Which sources are IPv4-only, from a resolver both sides can query.
 #
-# Read-only by design: no secrets, no connectable DATABASE_URL, no Jina calls,
-# no DeepSeek calls, no writes. Discovery only — which is the correct signal,
-# because detail extraction is proxied through r.jina.ai and therefore leaves
-# from Jina's network, not the runner's.
+# Read-only by design: no secrets, no connectable DATABASE_URL, no DeepSeek
+# calls, no writes. Discovery only — the correct signal for the *direct*
+# adapters, because detail extraction goes through r.jina.ai and leaves from
+# Jina's network. Note that pracuj.pl also proxies *discovery* through Jina
+# (anonymously), so its count is marked † and excluded from geo conclusions.
 on:
   workflow_dispatch:
     inputs:
@@ -284,6 +285,7 @@ jobs:
           const proxiedDrops = [];
           const matchedBaselineKeys = new Set();
           let compared = 0;
+          let comparedDirect = 0;
           let rowCount = 0;
 
           for (const [profileName, sources] of Object.entries(counts)) {
@@ -301,6 +303,7 @@ jobs:
                 const eu = Number(lookupBaseline(profileName, source));
                 if (Number.isFinite(eu)) {
                   compared += 1;
+                  if (!proxied.has(source)) comparedDirect += 1;
                   matchedBaselineKeys.add(scopedKey in baseline ? scopedKey : flatKey);
                   const delta = data.listings - eu;
                   const pct = eu === 0 ? "n/a" : `${Math.round((delta / eu) * 100)}%`;
@@ -340,11 +343,18 @@ jobs:
           } else if (drops.length > 0) {
             out.push(`**Fewer listings from this runner's IP:** ${drops.join(", ")}`);
             if (unmatchedLine) out.push(unmatchedLine);
+          } else if (proxiedDrops.length > 0 && comparedDirect === 0) {
+            out.push(
+              "**Inconclusive for direct sources:** no direct source had a baseline" +
+                ` to compare against. Only proxied sources were comparable (${proxiedDrops.join(", ")}),` +
+                " and their counts come from Jina, not this runner."
+            );
+            if (unmatchedLine) out.push(unmatchedLine);
           } else if (proxiedDrops.length > 0) {
             out.push(
-              "**No direct source returned fewer listings.** Proxied sources did" +
-                ` (${proxiedDrops.join(", ")}), but those counts come from Jina, not` +
-                " this runner — see the footnote."
+              `**No direct source returned fewer listings** (${comparedDirect} compared).` +
+                ` Proxied sources did (${proxiedDrops.join(", ")}), but those counts come` +
+                " from Jina, not this runner — see the footnote."
             );
             if (unmatchedLine) out.push(unmatchedLine);
           } else if (compared < rowCount) {
