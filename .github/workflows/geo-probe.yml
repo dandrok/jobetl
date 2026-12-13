@@ -45,31 +45,53 @@ jobs:
       - name: Egress identity and IPv6 reachability
         run: |
           set -uo pipefail
-          ipv4_json="$(curl -4 -fsS --max-time 10 https://ipinfo.io/json || echo '{}')"
-          ipv6_json="$(curl -6 -fsS --max-time 10 https://ipinfo.io/json || echo '')"
 
-          pick() { printf '%s' "$1" | sed -n "s/.*\"$2\": *\"\\([^\"]*\\)\".*/\\1/p"; }
+          # One dual-stack endpoint for both families. ipinfo.io's AAAA record
+          # does not resolve through every resolver, which reads as "no IPv6"
+          # and would be wrong; Cloudflare's trace answers on both.
+          trace4="$(curl -4 -fsS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace || true)"
+          trace6="$(curl -6 -fsS --max-time 10 https://www.cloudflare.com/cdn-cgi/trace || true)"
 
-          ipv4_ip="$(pick "$ipv4_json" ip)"
-          ipv4_city="$(pick "$ipv4_json" city)"
-          ipv4_country="$(pick "$ipv4_json" country)"
-          ipv6_ip="$(pick "$ipv6_json" ip)"
+          field() { printf '%s\n' "$1" | sed -n "s/^$2=//p"; }
+
+          ipv4_ip="$(field "$trace4" ip)"
+          ipv4_loc="$(field "$trace4" loc)"
+          ipv4_colo="$(field "$trace4" colo)"
+          ipv6_ip="$(field "$trace6" ip)"
+
+          # A failed curl is not proof of no IPv6: DNS or the endpoint can fail
+          # on a perfectly routed host. Check for a global route first.
+          if ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1; then
+            if [ -n "$ipv6_ip" ]; then ipv6_state="ok"; else ipv6_state="endpoint-failed"; fi
+          else
+            ipv6_state="no-route"
+          fi
+
+          case "$ipv6_state" in
+            ok)              ipv6_row="| IPv6 | \`$ipv6_ip\` | reachable |" ;;
+            endpoint-failed) ipv6_row="| IPv6 | **endpoint failed** | inconclusive: route exists, probe did not answer |" ;;
+            *)               ipv6_row="| IPv6 | **no global route** | runner has no IPv6 egress |" ;;
+          esac
 
           {
             echo "## Egress identity"
             echo
             echo "| Family | Endpoint | Location |"
             echo "|---|---|---|"
-            echo "| IPv4 | \`${ipv4_ip:-unreachable}\` | ${ipv4_city:-?}, ${ipv4_country:-?} |"
-            if [ -n "$ipv6_ip" ]; then
-              echo "| IPv6 | \`$ipv6_ip\` | reachable |"
-            else
-              echo "| IPv6 | **unreachable** | runner has no IPv6 egress |"
-            fi
+            echo "| IPv4 | \`${ipv4_ip:-unreachable}\` | ${ipv4_loc:-?} (edge ${ipv4_colo:-?}) |"
+            echo "$ipv6_row"
             echo
-            echo "> If the IPv6 row is unreachable, this runner cannot SSH to an"
-            echo "> IPv6-only host (actions/runner-images#668): an IPv6-only box needs"
-            echo "> a tunnel or a pull-based deploy instead of the current push-deploy."
+            case "$ipv6_state" in
+              endpoint-failed)
+                echo "> IPv6 routing exists but the probe endpoint failed. Inconclusive;"
+                echo "> retry before drawing any conclusion about IPv6-only deploys."
+                ;;
+              no-route)
+                echo "> No global IPv6 route. This runner cannot SSH to an IPv6-only host"
+                echo "> (actions/runner-images#668): such a box needs a tunnel, or a"
+                echo "> pull-based deploy instead of the current push-deploy."
+                ;;
+            esac
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Raw HTTP probe (before adapters)
@@ -116,6 +138,9 @@ jobs:
 
       - name: DNS view of each source (AAAA presence)
         run: |
+          # `node -` reads stdin: top-level await plus require() triggers
+          # ERR_AMBIGUOUS_MODULE_SYNTAX, so the async work lives in an IIFE and
+          # the script stays unambiguously CommonJS.
           node - <<'NODE'
           const fs = require("node:fs");
           const hosts = ["justjoin.it", "nofluffjobs.com", "bulldogjob.com", "it.pracuj.pl", "thesmartjobs.com"];
@@ -127,19 +152,27 @@ jobs:
             return (body.Answer || []).map((r) => r.type);
           }
 
-          const rows = [];
-          for (const host of hosts) {
-            const [aTypes, aaaaTypes] = await Promise.all([query(host, "A"), query(host, "AAAA")]);
-            const hasA = aTypes.includes(1) || aTypes.includes(5);
-            const hasAAAA = aaaaTypes.includes(28);
-            rows.push(`| \`${host}\` | ${hasA ? "yes" : "no"} | ${hasAAAA ? "yes" : "**no**"} |`);
-          }
+          (async () => {
+            const rows = [];
+            for (const host of hosts) {
+              const [aTypes, aaaaTypes] = await Promise.all([query(host, "A"), query(host, "AAAA")]);
+              const hasA = aTypes.includes(1) || aTypes.includes(5);
+              const hasAAAA = aaaaTypes.includes(28);
+              rows.push(`| \`${host}\` | ${hasA ? "yes" : "no"} | ${hasAAAA ? "yes" : "**no**"} |`);
+            }
 
-          fs.appendFileSync(
-            process.env.GITHUB_STEP_SUMMARY,
-            ["", "## DNS view (Cloudflare DoH)", "", "| Host | A | AAAA |", "|---|---|---|", ...rows, ""].join("\n") + "\n"
-          );
-          console.log(rows.join("\n"));
+            fs.appendFileSync(
+              process.env.GITHUB_STEP_SUMMARY,
+              ["", "## DNS view (Cloudflare DoH)", "", "| Host | A | AAAA |", "|---|---|---|", ...rows, ""].join("\n") + "\n"
+            );
+            console.log(rows.join("\n"));
+          })().catch((err) => {
+            console.log(`::warning::DNS view failed: ${err.message}`);
+            fs.appendFileSync(
+              process.env.GITHUB_STEP_SUMMARY,
+              ["", "## DNS view (Cloudflare DoH)", "", `**Failed:** ${err.message}`, ""].join("\n") + "\n"
+            );
+          });
           NODE
 
       - name: Install dependencies
