@@ -112,37 +112,72 @@ if ! npm run build:ui; then
 fi
 
 echo "==> reload"
-npx pm2 startOrReload ecosystem.config.cjs --env production 9>&-
 
-# Readiness: pm2 must report online AND the port must answer. The port alone can
-# be satisfied by a stale process while the new one died with EADDRINUSE.
-API_PROBE_URL="${API_PROBE_URL:-http://127.0.0.1:3001/api/jobs}"
-for i in $(seq 1 20); do
-    status="$(npx pm2 jlist 2>/dev/null 9>&- | node -e '
+# Read a field of the pm2 entry for this app ("missing" if the app is not there).
+pm2_field() {
+    npx pm2 jlist 2>/dev/null 9>&- | node -e '
         let raw = "";
         process.stdin.on("data", (c) => (raw += c)).on("end", () => {
+          const field = process.argv[1];
           try {
             const app = JSON.parse(raw).find((p) => p.name === "jobetl-api");
-            process.stdout.write(app ? String(app.pm2_env.status) : "missing");
+            if (!app || !app.pm2_env) return process.stdout.write("missing");
+            const value = app.pm2_env[field];
+            process.stdout.write(value === undefined ? "missing" : String(value));
           } catch {
             process.stdout.write("unknown");
           }
         });
-    ' 2>/dev/null || echo unknown)"
+    ' "$1" 2>/dev/null || echo unknown
+}
+
+PRE_UPTIME="$(pm2_field pm_uptime)"
+case "$PRE_UPTIME" in ''|missing|unknown) PRE_UPTIME=0 ;; esac
+
+npx pm2 startOrReload ecosystem.config.cjs --env production 9>&-
+
+# Readiness, twice over:
+#   1. pm2 reports online AND the port answers;
+#   2. that process is a *new* one (uptime newer than before the reload) and it
+#      is still up a few seconds later.
+# Without (2), the old process — still online and still holding 3001 during the
+# reload — satisfies the probe, and a new process that dies immediately after
+# would still be recorded as a good deploy.
+API_PROBE_URL="${API_PROBE_URL:-http://127.0.0.1:3001/api/jobs}"
+api_up=false
+for i in $(seq 1 20); do
+    status="$(pm2_field status)"
+    uptime="$(pm2_field pm_uptime)"
     code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$API_PROBE_URL" 2>/dev/null || true)"
 
     case "$code" in
-        200|401|403) [ "$status" = "online" ] && break ;;
+        200|401|403)
+            if [ "$status" = "online" ] && [ "$uptime" != "missing" ] && [ "$uptime" != "unknown" ] \
+               && [ "$uptime" -gt "$PRE_UPTIME" ]; then
+                api_up=true
+                break
+            fi
+            ;;
     esac
-
-    if [ "$i" = "20" ]; then
-        echo "API did not come up (pm2=$status http=$code); rolling back" >&2
-        rollback
-        npx pm2 startOrReload ecosystem.config.cjs --env production 9>&- || true
-        exit 1
-    fi
     sleep 1
 done
+
+if [ "$api_up" = true ]; then
+    sleep 5
+    status="$(pm2_field status)"
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$API_PROBE_URL" 2>/dev/null || true)"
+    case "$code" in
+        200|401|403) [ "$status" = "online" ] || api_up=false ;;
+        *) api_up=false ;;
+    esac
+fi
+
+if [ "$api_up" != true ]; then
+    echo "API did not come up, or did not stay up (pm2=${status:-unknown} http=${code:-none}); rolling back" >&2
+    rollback
+    npx pm2 startOrReload ecosystem.config.cjs --env production 9>&- || true
+    exit 1
+fi
 
 rm -rf dist.prev ui/dist.prev node_modules.prev
 npx pm2 save --force >/dev/null 2>&1 9>&- || true
