@@ -17,7 +17,10 @@ const softwareBulldogjobKeywords = [
   "Frontend",
   "Fullstack"
 ];
-const aiKeywords = ["llm", "ai", "genai", "machine learning"];
+// Specific Applied AI terms run before broad "ai" so they claim budget before
+// generic AI noise; "machine learning" and bare "python"/"fastapi" are omitted
+// to avoid ML-research and non-AI CRUD backend waste before LLM scoring.
+const aiKeywords = ["llm", "genai", "langchain", "langgraph", "rag", "ai"];
 const aiBulldogjobKeywords = ["LLM", "AI", "GenAI"];
 
 const softwareSources: SourceConfigMap = {
