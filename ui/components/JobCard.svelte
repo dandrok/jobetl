@@ -1,11 +1,12 @@
 <script lang="ts">
   import type { StoredJob } from "../types";
 
-  let { job, onToggleApply, onClick } = $props<{
+  interface Props {
     job: StoredJob;
-    onToggleApply: (id: string, isApplied: boolean) => void;
     onClick: (job: StoredJob) => void;
-  }>();
+  }
+
+  let { job, onClick }: Props = $props();
 
   // Helper to determine freshness
   const diffDays = $derived.by(() => {

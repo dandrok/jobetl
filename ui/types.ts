@@ -1,3 +1,7 @@
+export type FilterMode = "matched" | "all" | "rejected" | "applied" | "not-interested";
+export type TriStateFilter = "all" | "only" | "hide";
+export type SortMode = "score" | "date";
+
 export interface StoredJob {
   externalId: string;
   source: string;
@@ -5,7 +9,7 @@ export interface StoredJob {
   company: string;
   url: string;
   location?: string;
-  salary?: string;
+  salaryText?: string;
   status: "matched" | "rejected";
   matchScore?: number;
   matchReason?: string;

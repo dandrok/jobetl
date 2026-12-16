@@ -1,4 +1,19 @@
 <script lang="ts">
+  import type { FilterMode, TriStateFilter } from "../types";
+
+  interface Props {
+    totalEvaluated: number;
+    totalMatched: number;
+    totalApplied: number;
+    totalNotInterested: number;
+    avgScore: string;
+    rejectRate: string;
+    currentFilter: FilterMode;
+    appliedFilter: TriStateFilter;
+    notInterestedFilter: TriStateFilter;
+    onMetricClick: (type: FilterMode) => void;
+  }
+
   let {
     totalEvaluated,
     totalMatched,
@@ -10,18 +25,7 @@
     appliedFilter,
     notInterestedFilter,
     onMetricClick
-  } = $props<{
-    totalEvaluated: number;
-    totalMatched: number;
-    totalApplied: number;
-    totalNotInterested: number;
-    avgScore: string;
-    rejectRate: string;
-    currentFilter: "matched" | "all" | "rejected" | "applied" | "not-interested";
-    appliedFilter: "all" | "only" | "hide";
-    notInterestedFilter: "all" | "only" | "hide";
-    onMetricClick: (type: "all" | "matched" | "applied" | "not-interested" | "rejected") => void;
-  }>();
+  }: Props = $props();
 
   const isTotalActive = $derived(
     currentFilter === "all" && appliedFilter === "all" && notInterestedFilter === "hide"

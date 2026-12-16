@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { APICallError, RetryError } from "ai";
 
 import { loadRuntimeEnv } from "@core/env";
 import { JinaReaderClient } from "@jina/client";
@@ -302,8 +303,15 @@ function createPipelineDependencies(
   };
 }
 
+const FATAL_DEEPSEEK_STATUS_CODES = new Set([401, 402, 403, 404]);
+
 function isFatalDeepSeekError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error);
+  const root = RetryError.isInstance(error) ? (error.lastError ?? error) : error;
+  if (APICallError.isInstance(root) && root.statusCode !== undefined) {
+    return FATAL_DEEPSEEK_STATUS_CODES.has(root.statusCode);
+  }
+
+  const msg = root instanceof Error ? root.message : String(root);
   const lowerMsg = msg.toLowerCase();
   return (
     lowerMsg.includes("401") ||
@@ -441,11 +449,20 @@ export async function runPipeline(
     const scoreWorkerCount = Math.max(config.scoreConcurrency, 1);
     const fetchQueue = new AsyncQueue<JobListing>(fetchWorkerCount);
     const scoreQueue = new AsyncQueue<JobOffer>(scoreWorkerCount);
+    let fatalError: Error | undefined;
+    const abortFatal = (error: Error): void => {
+      if (fatalError) {
+        return;
+      }
+      fatalError = error;
+      fetchQueue.close();
+      scoreQueue.close();
+    };
 
     async function runFetchWorker(): Promise<void> {
       while (true) {
         const listing = await fetchQueue.dequeue();
-        if (!listing) {
+        if (!listing || fatalError) {
           return;
         }
 
@@ -476,6 +493,13 @@ export async function runPipeline(
             summary.fetched += 1;
           }
 
+          if (fatalError) {
+            snapshot.fetching -= 1;
+            activeFetchCompanies.delete(listing.externalId);
+            emitSnapshot("update");
+            return;
+          }
+
           snapshot.fetching -= 1;
           activeFetchCompanies.delete(listing.externalId);
           snapshot.queuedScore += 1;
@@ -488,6 +512,11 @@ export async function runPipeline(
           } else {
             snapshot.fetching -= 1;
             activeFetchCompanies.delete(listing.externalId);
+          }
+
+          if (fatalError) {
+            emitSnapshot("update");
+            return;
           }
 
           if (!preserveTerminalStatus) {
@@ -514,7 +543,7 @@ export async function runPipeline(
     async function runScoreWorker(): Promise<void> {
       while (true) {
         const offer = await scoreQueue.dequeue();
-        if (!offer) {
+        if (!offer || fatalError) {
           return;
         }
 
@@ -556,6 +585,16 @@ export async function runPipeline(
           }
           emitSnapshot("update");
         } catch (error) {
+          const fatalWrapped = isFatalDeepSeekError(error)
+            ? new Error(
+                `Fatal DeepSeek API Error: ${error instanceof Error ? error.message : String(error)}. Aborting pipeline.`,
+                { cause: error }
+              )
+            : undefined;
+          if (fatalWrapped) {
+            abortFatal(fatalWrapped);
+          }
+
           snapshot.scoring -= 1;
           activeScoreCompanies.delete(offer.externalId);
           if (!preserveTerminalStatus) {
@@ -576,34 +615,58 @@ export async function runPipeline(
             error instanceof Error ? error.message : String(error)
           );
 
-          if (isFatalDeepSeekError(error)) {
-            throw new Error(
-              `Fatal DeepSeek API Error: ${error instanceof Error ? error.message : String(error)}. Aborting pipeline.`,
-              { cause: error }
-            );
+          if (fatalWrapped) {
+            throw fatalWrapped;
           }
         }
       }
     }
 
     const scoreWorkers = Array.from({ length: scoreWorkerCount }, () => runScoreWorker());
+    const scoreWorkersSettled = Promise.allSettled(scoreWorkers);
     const fetchWorkers = Array.from({ length: fetchWorkerCount }, () => runFetchWorker());
 
+    let workerFailure: unknown;
     try {
-      for (const listing of listingsToProcess) {
-        await fetchQueue.enqueue(listing);
+      try {
+        for (const listing of listingsToProcess) {
+          if (fatalError) {
+            break;
+          }
+          await fetchQueue.enqueue(listing);
+        }
+      } catch (error) {
+        if (!fatalError) {
+          throw error;
+        }
+      } finally {
+        fetchQueue.close();
+      }
+
+      await Promise.all(fetchWorkers);
+    } catch (error) {
+      if (!fatalError) {
+        workerFailure = error;
       }
     } finally {
       fetchQueue.close();
-    }
-
-    try {
-      await Promise.all(fetchWorkers);
-    } finally {
+      await Promise.allSettled(fetchWorkers);
       scoreQueue.close();
     }
 
-    await Promise.all(scoreWorkers);
+    const scoreResults = await scoreWorkersSettled;
+    if (fatalError) {
+      throw fatalError;
+    }
+    if (workerFailure !== undefined) {
+      throw workerFailure;
+    }
+    const rejectedScore = scoreResults.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected"
+    );
+    if (rejectedScore) {
+      throw rejectedScore.reason;
+    }
 
     summary.stored = await dependencies.countStoredJobs();
     snapshot.stage = "done";

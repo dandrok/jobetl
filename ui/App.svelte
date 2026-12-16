@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { fade } from "svelte/transition";
   import { flip } from "svelte/animate";
-  import type { StoredJob } from "./types";
+  import type { FilterMode, SortMode, StoredJob, TriStateFilter } from "./types";
   import JobCard from "./components/JobCard.svelte";
   import Drawer from "./components/Drawer.svelte";
   import Login from "./components/Login.svelte";
@@ -11,13 +11,11 @@
   let isAuthenticated = $state<boolean | null>(null);
 
   let allJobs = $state<StoredJob[]>([]);
-  let currentFilter = $state<"matched" | "all" | "rejected" | "applied" | "not-interested">(
-    "matched"
-  );
-  let currentSort = $state<"score" | "date">("score");
+  let currentFilter = $state<FilterMode>("matched");
+  let currentSort = $state<SortMode>("score");
   let searchQuery = $state("");
-  let appliedFilter = $state<"all" | "only" | "hide">("all");
-  let notInterestedFilter = $state<"all" | "only" | "hide">("hide");
+  let appliedFilter = $state<TriStateFilter>("all");
+  let notInterestedFilter = $state<TriStateFilter>("hide");
   let minScore = $state(0);
   let maxScore = $state(100);
 
@@ -208,8 +206,8 @@
       const sources = [...new Set(allJobs.map((j) => j.source))].filter(Boolean);
       selectedSources = new Set(sources);
       isAuthenticated = true;
-    } catch (err: any) {
-      error = err.message;
+    } catch (err: unknown) {
+      error = err instanceof Error ? err.message : String(err);
       if (isAuthenticated === null) {
         isAuthenticated = false;
       }
@@ -267,7 +265,7 @@
 
   let isSidebarCollapsed = $state(true);
 
-  function handleFilterChange(f: "matched" | "all" | "rejected" | "applied" | "not-interested") {
+  function handleFilterChange(f: FilterMode) {
     currentFilter = f;
     if (f === "applied") {
       appliedFilter = "only";
@@ -284,7 +282,7 @@
     }
   }
 
-  function handleAppliedFilterChange(f: "all" | "only" | "hide") {
+  function handleAppliedFilterChange(f: TriStateFilter) {
     appliedFilter = f;
     if (f === "only") {
       currentFilter = "applied";
@@ -296,7 +294,7 @@
     }
   }
 
-  function handleNotInterestedFilterChange(f: "all" | "only" | "hide") {
+  function handleNotInterestedFilterChange(f: TriStateFilter) {
     notInterestedFilter = f;
     if (f === "only") {
       currentFilter = "not-interested";
@@ -446,11 +444,7 @@
                       transition:fade={{ duration: 150 }}
                       class="w-full"
                     >
-                      <JobCard
-                        {job}
-                        onToggleApply={toggleApply}
-                        onClick={(j) => (selectedJob = j)}
-                      />
+                      <JobCard {job} onClick={(j) => (selectedJob = j)} />
                     </div>
                   {/each}
                 </div>

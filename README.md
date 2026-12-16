@@ -2,7 +2,7 @@
 
 JobETL automates the ingestion, filtering, and scoring of software engineering job postings against candidate profile briefs.
 
-The pipeline discovers listings from supported job boards, extracts full offer descriptions (using Jina Reader with an automated Cheerio HTML-to-text fallback), scores each role using DeepSeek V4, and stores deduplicated results in PostgreSQL via **Drizzle ORM**. Alerts are dispatched through Resend as a unified digest with real-time scraper health telemetry, with optional bi-directional synchronization to Notion.
+The pipeline discovers listings from supported job boards, extracts full offer descriptions (using Jina Reader with an automated Cheerio HTML-to-text fallback), scores each role using DeepSeek Flash (`deepseek-flash`), and stores deduplicated results in PostgreSQL via **Drizzle ORM**. Alerts are dispatched through Resend as a unified digest with real-time scraper health telemetry, with optional bi-directional synchronization to Notion.
 
 ## The Idea In 30 Seconds
 
@@ -16,7 +16,7 @@ The pipeline discovers listings from supported job boards, extracts full offer d
 - **Runtime:** Node.js + TypeScript
 - **Job Sources:** `justjoin.it`, `nofluffjobs`, `bulldogjob`, `pracuj.pl`, `thesmartjobs.com`, plus three remote feeds — `weworkremotely.com` (RSS), `remoteok.com` (JSON), `himalayas.app` (JSON, cursor-paginated)
 - **Full-Offer Extraction:** Jina Reader API (with automated local Cheerio HTML-to-text fallback)
-- **AI Matching:** DeepSeek V4 (`deepseek-v4-flash`) via the Vercel AI SDK
+- **AI Matching:** DeepSeek Flash (`deepseek-flash`, served by V4.1 Flash) via the Vercel AI SDK (`generateText` + `Output.object`)
 - **Storage:** Containerized PostgreSQL managed with **Drizzle ORM**
 - **Dashboard:** Svelte 5 + Vite (behind an authenticated Node.js API with Argon2 verification)
 - **Alerts:** Resend Email API (consolidated multi-profile digests + scraper health telemetry)
@@ -38,9 +38,9 @@ The pipeline uses a decoupled, four-tier architecture designed for speed, resili
 - **Jina Reader API** (`https://r.jina.ai/`) acts as the primary extractor, resolving target pages, stripping navbars, modals, and tracking scripts, and returning clean Markdown.
 - **Cheerio Fallback:** If Jina Reader is rate-limited (HTTP 429), out of credits (HTTP 402), or unreachable, the pipeline automatically fetches raw HTML directly and strips markup locally. This ensures continuous, zero-cost operational resilience.
 
-### 3. Intelligence & Scoring (DeepSeek V4)
+### 3. Intelligence & Scoring (DeepSeek Flash)
 
-- **DeepSeek V4 Flash** evaluates extracted markdown descriptions against profile CV briefs (`cv.md`, `cv-ai.md`, ...).
+- **DeepSeek Flash (`deepseek-flash`)** evaluates extracted markdown descriptions against profile CV briefs (`cv.md`, `cv-ai.md`, ...).
 - DeepSeek provides high reasoning accuracy at minimal token cost, allowing high-throughput candidate evaluation without excessive API overhead.
 
 ### 4. Storage & State Management (PostgreSQL + Drizzle ORM)
@@ -69,7 +69,7 @@ flowchart TD
     end
 
     subgraph Intelligence [3. Evaluation Layer]
-        G --> DS[DeepSeek V4 Flash]
+        G --> DS[DeepSeek Flash]
         DS -->|Evaluate against CV Brief| I{Score >= Threshold?}
         I -->|Yes| J[Status: 'matched']
         I -->|No| K[Status: 'rejected']
@@ -91,7 +91,7 @@ flowchart TD
 
 Required for core pipeline execution:
 
-- `DEEPSEEK_API_KEY`: Authentication key for DeepSeek V4 matching.
+- `DEEPSEEK_API_KEY`: Authentication key for DeepSeek Flash matching.
 - `DATABASE_URL`: PostgreSQL connection string (must use loopback in local dev).
 
 Optional:
@@ -109,7 +109,7 @@ Optional:
 
 `src/core/tracing.ts` starts an OpenTelemetry tracer provider with Langfuse's span processor and
 registers the AI SDK 7 integration (`registerTelemetry` + `LangfuseVercelAiSdkIntegration`) once
-per CLI invocation, so every `generateObject` scoring call lands in Langfuse as a trace — prompt,
+per CLI invocation, so every `generateText` scoring call lands in Langfuse as a trace — prompt,
 output, tokens and latency — without the matcher importing anything tracing-aware.
 
 Traces go to a **local** Langfuse stack, not Langfuse Cloud. Start it once (six containers:
@@ -297,5 +297,6 @@ This single command atomically runs:
 
 - Prettier code style validation (`npm run format:check`)
 - ESLint static analysis (`npm run lint`)
+- Svelte 5 & UI TypeScript validation (`npm run check:ui`)
 - TypeScript production build (`npm run build`)
 - Vitest unit & integration test suites (`npm test`)

@@ -1,7 +1,15 @@
 <script lang="ts">
-  let { onLoginSuccess } = $props<{
+  interface Props {
     onLoginSuccess: () => void;
-  }>();
+  }
+
+  interface LoginResponse {
+    success?: boolean;
+    remainingAttempts?: number;
+    error?: string;
+  }
+
+  let { onLoginSuccess }: Props = $props();
 
   let password = $state("");
   let errorMessage = $state("");
@@ -25,13 +33,16 @@
         credentials: "include"
       });
 
-      let data: any;
+      let raw: unknown;
       try {
-        data = await res.json();
+        raw = await res.json();
       } catch {
         errorMessage = `Server error (${res.status}): Invalid response format.`;
         return;
       }
+
+      const data: LoginResponse =
+        typeof raw === "object" && raw !== null ? (raw as LoginResponse) : {};
 
       if (res.ok && data.success) {
         onLoginSuccess();

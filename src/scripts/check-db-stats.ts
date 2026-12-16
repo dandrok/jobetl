@@ -1,6 +1,6 @@
 import "dotenv/config";
-import { PostgresJobRepository } from "../storage/postgres-job-repository";
-import { config } from "../core/config";
+import { PostgresJobRepository } from "@storage/postgres-job-repository";
+import { config } from "@core/config";
 
 async function checkStats() {
   const repo = new PostgresJobRepository(config.databaseUrl);

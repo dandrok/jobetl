@@ -4,13 +4,15 @@
   import { cubicOut } from "svelte/easing";
   import { focusTrap } from "../actions/focusTrap";
 
-  let { job, isOpen, onClose, onToggleApply, onToggleNotInterested } = $props<{
+  interface Props {
     job: StoredJob | null;
     isOpen: boolean;
     onClose: () => void;
     onToggleApply: (id: string, isApplied: boolean) => void;
     onToggleNotInterested: (id: string, isNotInterested: boolean) => void;
-  }>();
+  }
+
+  let { job, isOpen, onClose, onToggleApply, onToggleNotInterested }: Props = $props();
 
   let lastNonNullJob = $state<StoredJob | null>(null);
 

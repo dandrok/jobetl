@@ -1,4 +1,19 @@
 <script lang="ts">
+  import type { FilterMode, SortMode } from "../types";
+
+  interface Props {
+    currentFilter: FilterMode;
+    currentSort: SortMode;
+    onSortChange: (s: SortMode) => void;
+    searchQuery: string;
+    onSearchChange: (q: string) => void;
+    onToggleSidebar: () => void;
+    isSidebarCollapsed: boolean;
+    minScore?: number;
+    maxScore?: number;
+    onResetScoreRange: () => void;
+  }
+
   let {
     currentFilter,
     currentSort,
@@ -10,20 +25,9 @@
     minScore = 0,
     maxScore = 100,
     onResetScoreRange
-  } = $props<{
-    currentFilter: "matched" | "all" | "rejected" | "applied" | "not-interested";
-    currentSort: "score" | "date";
-    onSortChange: (s: "score" | "date") => void;
-    searchQuery: string;
-    onSearchChange: (q: string) => void;
-    onToggleSidebar: () => void;
-    isSidebarCollapsed: boolean;
-    minScore?: number;
-    maxScore?: number;
-    onResetScoreRange: () => void;
-  }>();
+  }: Props = $props();
 
-  function getTitle(f: "matched" | "all" | "rejected" | "applied" | "not-interested") {
+  function getTitle(f: FilterMode) {
     if (f === "matched") return "Matched";
     if (f === "all") return "All Evaluated";
     if (f === "applied") return "Applied";
@@ -119,7 +123,7 @@
       <select
         aria-label="Sort jobs"
         value={currentSort}
-        onchange={(e) => onSortChange(e.currentTarget.value as "score" | "date")}
+        onchange={(e) => onSortChange(e.currentTarget.value as SortMode)}
         class="w-full bg-(--bg-surface) border border-(--border-subtle) text-(--text-primary) pl-4 pr-10 py-2.5 rounded-lg text-sm outline-none cursor-pointer appearance-none transition-all duration-200 focus:border-(--text-primary)"
       >
         <option value="score">Sort by Score</option>

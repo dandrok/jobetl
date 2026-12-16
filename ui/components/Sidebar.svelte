@@ -2,7 +2,27 @@
   import { fly, fade } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
   import { focusTrap } from "../actions/focusTrap";
+  import type { FilterMode, TriStateFilter } from "../types";
   import RangeSlider from "./RangeSlider.svelte";
+
+  interface Props {
+    currentFilter: FilterMode;
+    onFilterChange: (f: FilterMode) => void;
+    allSources: string[];
+    selectedSources: Set<string>;
+    onToggleSource: (s: string) => void;
+    onToggleTheme: () => void;
+    isCollapsed: boolean;
+    onClose: () => void;
+    appliedFilter: TriStateFilter;
+    onAppliedFilterChange: (f: TriStateFilter) => void;
+    notInterestedFilter: TriStateFilter;
+    onNotInterestedFilterChange: (f: TriStateFilter) => void;
+    minScore?: number;
+    maxScore?: number;
+    sourceCounts?: Record<string, number>;
+    onLogout?: () => void;
+  }
 
   let {
     currentFilter,
@@ -21,24 +41,7 @@
     maxScore = $bindable(100),
     sourceCounts = {},
     onLogout
-  } = $props<{
-    currentFilter: "matched" | "all" | "rejected" | "applied" | "not-interested";
-    onFilterChange: (f: "matched" | "all" | "rejected" | "applied" | "not-interested") => void;
-    allSources: string[];
-    selectedSources: Set<string>;
-    onToggleSource: (s: string) => void;
-    onToggleTheme: () => void;
-    isCollapsed: boolean;
-    onClose: () => void;
-    appliedFilter: "all" | "only" | "hide";
-    onAppliedFilterChange: (f: "all" | "only" | "hide") => void;
-    notInterestedFilter: "all" | "only" | "hide";
-    onNotInterestedFilterChange: (f: "all" | "only" | "hide") => void;
-    minScore?: number;
-    maxScore?: number;
-    sourceCounts?: Record<string, number>;
-    onLogout?: () => void;
-  }>();
+  }: Props = $props();
 
   let windowWidth = $state(0);
   let isMobile = $derived(windowWidth < 1024);
@@ -60,7 +63,7 @@
   ] as const;
 </script>
 
-{#snippet filterIcon(id: "matched" | "all" | "applied" | "not-interested" | "rejected")}
+{#snippet filterIcon(id: FilterMode)}
   {#if id === "matched"}
     <polyline points="20 6 9 17 4 12"></polyline>
   {:else if id === "all"}
@@ -80,21 +83,21 @@
 
 {#snippet triStateFilter(
   label: string,
-  value: "all" | "only" | "hide",
-  onchange: (f: "all" | "only" | "hide") => void
+  value: TriStateFilter,
+  onchange: (f: TriStateFilter) => void
 )}
   <div class="flex flex-col gap-1">
     <span class="text-xs text-(--text-tertiary) font-semibold">{label}</span>
     <div
       class="grid grid-cols-3 gap-1 bg-(--bg-base) p-1 rounded-lg border border-(--border-subtle)"
     >
-      {#each ["all", "only", "hide"] as opt}
+      {#each ["all", "only", "hide"] as const as opt}
         <button
           class="px-2 py-1.5 text-xs rounded font-medium transition-colors cursor-pointer {value ===
           opt
             ? 'bg-(--bg-surface) text-(--text-primary) shadow-sm'
             : 'text-(--text-secondary) hover:text-(--text-primary)'}"
-          onclick={() => onchange(opt as "all" | "only" | "hide")}
+          onclick={() => onchange(opt)}
         >
           {opt.charAt(0).toUpperCase() + opt.slice(1)}
         </button>
