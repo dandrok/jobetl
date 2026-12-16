@@ -16,6 +16,7 @@
     "hash:password": "tsx --no-deprecation src/scripts/generate-password-hash.ts",
     "check:sources": "tsx src/cli.ts check-sources",
     "dev:ui": "vite",
+    "check:ui": "svelte-check --tsconfig ./ui/tsconfig.json",
     "build:ui": "vite build",
     "report": "tsx src/cli.ts report",
     "import:notion": "tsx src/cli.ts import-notion",
@@ -31,10 +32,10 @@
     "db:migrate": "drizzle-kit migrate",
     "api": "tsx src/cli.ts serve",
     "dashboard": "concurrently \"npm run api\" \"npm run dev:ui\"",
-    "lint": "eslint 'src/**/*.ts' 'tests/**/*.ts' 'ui/**/*.{ts,svelte}'",
+    "lint": "eslint 'src/**/*.ts' 'tests/**/*.ts' 'ui/**/*.ts'",
     "format": "prettier --write 'src/**/*.ts' 'tests/**/*.ts' 'ui/**/*.{ts,svelte}' --plugin prettier-plugin-svelte",
     "format:check": "prettier --check 'src/**/*.ts' 'tests/**/*.ts' 'ui/**/*.{ts,svelte}' --plugin prettier-plugin-svelte",
-    "check": "npm run format:check && npm run lint && npm run build && npm run test"
+    "check": "npm run format:check && npm run lint && npm run check:ui && npm run build && npm run test"
   },
   "dependencies": {
     "@ai-sdk/deepseek": "^3.0.99",
