@@ -1,17 +1,19 @@
 <script lang="ts">
+  interface Props {
+    min?: number;
+    max?: number;
+    rangeMin?: number;
+    rangeMax?: number;
+    step?: number;
+  }
+
   let {
     min = $bindable(0),
     max = $bindable(100),
     rangeMin = 0,
     rangeMax = 100,
     step = 1
-  } = $props<{
-    min?: number;
-    max?: number;
-    rangeMin?: number;
-    rangeMax?: number;
-    step?: number;
-  }>();
+  }: Props = $props();
 
   let activeInput = $state<"min" | "max">("min");
   let container = $state<HTMLDivElement | null>(null);
@@ -54,7 +56,7 @@
 
 <div class="flex flex-col gap-2 w-full">
   <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
     bind:this={container}
     onclick={handleTrackClick}
