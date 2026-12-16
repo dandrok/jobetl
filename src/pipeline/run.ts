@@ -585,6 +585,16 @@ export async function runPipeline(
           }
           emitSnapshot("update");
         } catch (error) {
+          const fatalWrapped = isFatalDeepSeekError(error)
+            ? new Error(
+                `Fatal DeepSeek API Error: ${error instanceof Error ? error.message : String(error)}. Aborting pipeline.`,
+                { cause: error }
+              )
+            : undefined;
+          if (fatalWrapped) {
+            abortFatal(fatalWrapped);
+          }
+
           snapshot.scoring -= 1;
           activeScoreCompanies.delete(offer.externalId);
           if (!preserveTerminalStatus) {
@@ -605,13 +615,8 @@ export async function runPipeline(
             error instanceof Error ? error.message : String(error)
           );
 
-          if (isFatalDeepSeekError(error)) {
-            const wrapped = new Error(
-              `Fatal DeepSeek API Error: ${error instanceof Error ? error.message : String(error)}. Aborting pipeline.`,
-              { cause: error }
-            );
-            abortFatal(wrapped);
-            throw wrapped;
+          if (fatalWrapped) {
+            throw fatalWrapped;
           }
         }
       }
