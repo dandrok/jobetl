@@ -1028,4 +1028,73 @@ describe("runPipeline", () => {
     );
     expect(scoreOffer).toHaveBeenCalledTimes(1);
   });
+
+  test("unblocks fetch producers and rejects when more offers than scoreConcurrency hit fatal 404", async () => {
+    const config = createConfig();
+    config.fetchConcurrency = 1;
+    config.scoreConcurrency = 1;
+    // Five listings fill scoring (1), scoreQueue (1), blocked scoreQueue.enqueue (1),
+    // fetchQueue (1), and leave the discovery producer blocked in fetchQueue.enqueue (5th).
+    const listings = [
+      createListing("fatal-overflow-1"),
+      createListing("fatal-overflow-2"),
+      createListing("fatal-overflow-3"),
+      createListing("fatal-overflow-4"),
+      createListing("fatal-overflow-5")
+    ];
+    const repository = createRepository();
+    const scoreOffer = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      throw new APICallError({
+        message: "Model not found",
+        url: "https://api.deepseek.com/chat/completions",
+        requestBodyValues: {},
+        statusCode: 404,
+        isRetryable: false
+      });
+    });
+    const dependencies = createDependencies(repository, listings, { scoreOffer });
+
+    await expect(runPipeline(config, undefined, dependencies)).rejects.toThrow(
+      /Fatal DeepSeek API Error/
+    );
+    expect(scoreOffer).toHaveBeenCalledTimes(1);
+  });
+
+  test("waits for all active score workers to settle before rejecting on a fatal error", async () => {
+    const config = createConfig();
+    config.fetchConcurrency = 2;
+    config.scoreConcurrency = 2;
+    const listings = [createListing("fatal-fast"), createListing("slow-sibling")];
+    const repository = createRepository();
+    let slowSaved = false;
+    const originalSaveScoredJob = repository.saveScoredJob.bind(repository);
+    repository.saveScoredJob = async (candidate, profileId) => {
+      await originalSaveScoredJob(candidate, profileId);
+      if (candidate.job.externalId === listings[1].externalId) {
+        slowSaved = true;
+      }
+    };
+
+    const scoreOffer = vi.fn(async (job: JobOffer) => {
+      if (job.externalId === listings[0].externalId) {
+        throw new APICallError({
+          message: "Unauthorized",
+          url: "https://api.deepseek.com/chat/completions",
+          requestBodyValues: {},
+          statusCode: 401,
+          isRetryable: false
+        });
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return createMatchResult(0.9);
+    });
+    const dependencies = createDependencies(repository, listings, { scoreOffer });
+
+    await expect(runPipeline(config, undefined, dependencies)).rejects.toThrow(
+      /Fatal DeepSeek API Error/
+    );
+    expect(slowSaved).toBe(true);
+  });
 });
