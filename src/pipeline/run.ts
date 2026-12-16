@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { APICallError, RetryError } from "ai";
 
 import { loadRuntimeEnv } from "@core/env";
 import { JinaReaderClient } from "@jina/client";
@@ -302,8 +303,15 @@ function createPipelineDependencies(
   };
 }
 
+const FATAL_DEEPSEEK_STATUS_CODES = new Set([401, 402, 403, 404]);
+
 function isFatalDeepSeekError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error);
+  const root = RetryError.isInstance(error) ? (error.lastError ?? error) : error;
+  if (APICallError.isInstance(root) && root.statusCode !== undefined) {
+    return FATAL_DEEPSEEK_STATUS_CODES.has(root.statusCode);
+  }
+
+  const msg = root instanceof Error ? root.message : String(root);
   const lowerMsg = msg.toLowerCase();
   return (
     lowerMsg.includes("401") ||

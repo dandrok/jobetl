@@ -4,7 +4,7 @@ import type { NodeSDK } from "@opentelemetry/sdk-node";
 /**
  * Langfuse tracing for the scoring stage.
  *
- * AI SDK v7 fans every `generateObject` call out to the integrations registered
+ * AI SDK v7 fans every `generateText` call out to the integrations registered
  * with `registerTelemetry`, so the matcher is traced without importing anything
  * tracing-aware. Traces are exported over OTLP to a Langfuse instance — by
  * default the local `docker-compose.langfuse.yml` stack, not Langfuse Cloud. It

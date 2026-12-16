@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { APICallError, RetryError } from "ai";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { formatPipelineProgressText } from "@progress/formatters";
@@ -998,5 +999,33 @@ describe("runPipeline", () => {
       "fetch worker exploded"
     );
     expect(scoreQueueCloseCount).toBe(1);
+  });
+
+  test("aborts the pipeline immediately on fatal DeepSeek APICallError wrapped in RetryError", async () => {
+    const config = createConfig();
+    const listings = [createListing("fatal-404"), createListing("should-not-matter")];
+    const repository = createRepository();
+    const apiError = new APICallError({
+      message: "Model not found",
+      url: "https://api.deepseek.com/chat/completions",
+      requestBodyValues: {},
+      statusCode: 404,
+      isRetryable: false
+    });
+    const retryError = new RetryError({
+      message: "Failed after retries",
+      reason: "errorNotRetryable",
+      errors: [apiError]
+    });
+
+    const scoreOffer = vi.fn(async () => {
+      throw retryError;
+    });
+    const dependencies = createDependencies(repository, listings, { scoreOffer });
+
+    await expect(runPipeline(config, undefined, dependencies)).rejects.toThrow(
+      /Fatal DeepSeek API Error/
+    );
+    expect(scoreOffer).toHaveBeenCalledTimes(1);
   });
 });
