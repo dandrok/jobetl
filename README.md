@@ -152,6 +152,35 @@ The same holds when the exporter itself refuses to start.
 that, and `@opentelemetry/sdk-node` is held on the `0.223.x` line so the bundled OTLP exporter
 stays inside the same range. Bump them together, not one at a time.
 
+## Python Job Agent (v1)
+
+`agent/` is a Python 3.15 LangGraph CLI for chatting with the stored jobs over SSH on the
+pipeline VM. v1 answers read-only questions over `public.jobs` (search/filter, fetch full listing)
+and explains fit pros/cons against `cv.md` / `cv-ai.md`.
+
+```bash
+cd agent
+uv sync
+uv run python -m jobetl_agent.cli chat --thread cli
+# fresh conversation:
+uv run python -m jobetl_agent.cli chat --new-thread
+```
+
+- **Tools (read-only):** `search_jobs` (slim rows, never `offer_markdown`), `get_job`
+  (full markdown), `get_profile_brief` (allowlisted `cv.md` / `cv-ai.md`).
+- **Memory:** conversation threads are persisted in Postgres in the `langgraph` schema
+  (`LANGGRAPH_SCHEMA` override allowed).
+- **Env:** uses `DATABASE_URL`, `DEEPSEEK_API_KEY`, optional `AGENT_MODEL`
+  (default `deepseek-flash`), plus the same `LANGFUSE_*` variables as the scoring pipeline.
+  For the GCP VM set `LANGFUSE_BASE_URL=https://cloud.langfuse.com` explicitly — the
+  agent config defaults to the local stack URL.
+- **Secret safety:** settings render secrets masked; errors/logs scrub collected secrets
+  (including DB passwords in URL query parameters); config fails soft when Langfuse is off or
+  misconfigured. The Langfuse client masks secret values and replaces `cv.md` / `cv-ai.md`
+  content with `[REDACTED_PROFILE_BRIEF]` before export (raw and JSON-escaped forms are
+  scrubbed regardless of whether the collector is local or Cloud).
+- **Tests:** `cd agent && uv run pytest -q && uv run ruff check src tests`.
+
 ## Quick Setup
 
 1. Install dependencies:
