@@ -168,8 +168,9 @@ uv run python -m jobetl_agent.tui --thread cli
 uv run python -m jobetl_agent.tui --new-thread
 ```
 
-TUI keys: `/new` (or `Ctrl+N`) starts a new thread, `Ctrl+Q` quits, `/quit`/`exit` also exit.
-A plain line-based CLI remains available:
+The TUI streams DeepSeek tokens into a live Markdown widget while showing an animated spinner
+and tool-progress status (`calling search_jobs…`). Keys: `/new` (or `Ctrl+N`) starts a new
+thread, `Ctrl+Q` quits, `/quit`/`exit` also exit. A plain line-based CLI remains available:
 `uv run python -m jobetl_agent.cli chat --new-thread`.
 
 - **Tools (read-only):** `search_jobs` (slim rows, never `offer_markdown`), `count_jobs`

@@ -10,12 +10,12 @@ from uuid import uuid4
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import VerticalScroll
-from textual.widgets import Footer, Header, Input, Markdown, Static
+from textual.containers import Horizontal, VerticalScroll
+from textual.widgets import Footer, Header, Input, LoadingIndicator, Markdown, Static
 
 from jobetl_agent.cli import resolve_thread_id
 from jobetl_agent.config import AgentSettings, get_settings, require_deepseek_api_key
-from jobetl_agent.conversation import run_turn
+from jobetl_agent.conversation import stream_turn
 from jobetl_agent.graph import build_graph, open_checkpointer
 from jobetl_agent.security import collect_secret_values, safe_error_message
 from jobetl_agent.tracing import flush_tracing, shutdown_tracing, start_tracing
@@ -46,7 +46,9 @@ class JobETLAgentApp(App[None]):
     #chat { height: 1fr; padding: 0 1; }
     .user-msg { margin-top: 1; color: $accent; text-style: bold; }
     .assistant-msg { margin-bottom: 1; }
-    .thinking { color: $text-muted; text-style: italic; margin-bottom: 1; }
+    .thinking-row { height: 1; margin-bottom: 1; }
+    .spinner { width: 3; height: 1; }
+    .thinking-text { color: $text-muted; text-style: italic; height: 1; }
     #status { height: 1; background: $panel; color: $text-muted; padding: 0 1; }
     #prompt { height: 3; }
     """
@@ -137,31 +139,99 @@ class JobETLAgentApp(App[None]):
 
         self._busy = True
         input_widget.disabled = True
+        # Capture the thread at submit time: Ctrl+N can change self.thread_id before
+        # the worker coroutine gets its first slice.
+        thread_id = self.thread_id
         # Run in a worker: message handlers block the app's message queue while they await,
         # which would prevent quit/new-thread bindings from being handled mid-turn.
-        self.run_worker(self._process_turn(text, input_widget), exclusive=True)
+        self.run_worker(self._process_turn(text, thread_id, input_widget), exclusive=True)
 
-    async def _process_turn(self, text: str, input_widget: Input) -> None:
+    async def _process_turn(self, text: str, thread_id: str, input_widget: Input) -> None:
         chat = self.query_one("#chat", VerticalScroll)
         await self._mount_message(user_text=text)
-        thinking = Static("thinking…", classes="thinking")
-        await chat.mount(thinking)
+        thinking_row = Horizontal(
+            LoadingIndicator(classes="spinner"),
+            Static("thinking…", classes="thinking-text", markup=False),
+            classes="thinking-row",
+        )
+        await chat.mount(thinking_row)
         chat.scroll_end(animate=False)
+        thinking_text = thinking_row.query_one(".thinking-text", Static)
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+
+        def on_event(kind: str, data: str = "") -> None:
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, (kind, data or ""))
+            except RuntimeError:
+                # Event loop already closed (e.g. app exiting mid-turn).
+                pass
+
+        def run() -> tuple[str | None, Exception | None]:
+            try:
+                return stream_turn(self.graph, thread_id, text, self.handler, on_event), None
+            except Exception as error:
+                return None, error
+            finally:
+                try:
+                    loop.call_soon_threadsafe(queue.put_nowait, ("__done__", ""))
+                except RuntimeError:
+                    pass
+
+        thread_task = asyncio.create_task(asyncio.to_thread(run))
+        answer_widget: Markdown | None = None
+        buffer = ""
+        last_render = 0.0
+        result: str | None = None
+        error: Exception | None = None
 
         try:
-            answer = await asyncio.to_thread(
-                run_turn,
-                self.graph,
-                self.thread_id,
-                text,
-                self.handler,
-            )
-        except Exception as error:
-            answer = f"**Error:** {safe_error_message(error, self.secrets)}"
+            while True:
+                kind, data = await queue.get()
+                if kind == "__done__":
+                    break
+                if kind == "tool_call":
+                    thinking_row.display = True
+                    thinking_text.update(f"calling {data}…" if data else "thinking…")
+                elif kind == "tool_done":
+                    thinking_row.display = True
+                    thinking_text.update("thinking…")
+                elif kind == "reset":
+                    buffer = ""
+                    if answer_widget is not None:
+                        await answer_widget.update("")
+                    # Bring the spinner back while the tool call runs.
+                    thinking_row.display = True
+                elif kind == "token":
+                    buffer = data
+                    if thinking_row.display:
+                        thinking_row.display = False
+                    if answer_widget is None:
+                        answer_widget = Markdown(buffer, classes="assistant-msg")
+                        await chat.mount(answer_widget)
+                        chat.scroll_end(animate=False)
+                    elif loop.time() - last_render >= 0.05:
+                        await answer_widget.update(buffer)
+                        last_render = loop.time()
+                        chat.scroll_end(animate=False)
+            result, error = await thread_task
+        except Exception as caught:
+            error = error or caught
         finally:
-            await thinking.remove()
+            await thinking_row.remove()
 
-        await self._mount_message(markdown=answer)
+        if error is not None:
+            await self._mount_message(
+                markdown=f"**Error:** {safe_error_message(error, self.secrets)}"
+            )
+        else:
+            final_text = result or "(no response)"
+            if answer_widget is None:
+                await self._mount_message(markdown=final_text)
+            else:
+                await answer_widget.update(final_text)
+                chat.scroll_end(animate=False)
         input_widget.disabled = False
         input_widget.focus()
         self._busy = False

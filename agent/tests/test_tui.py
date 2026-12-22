@@ -6,9 +6,10 @@ import asyncio
 import threading
 
 import pytest
-from langchain_core.messages import AIMessage
-from textual.widgets import Input, Markdown, Static
+from langchain_core.messages import AIMessageChunk, ToolMessage
+from textual.widgets import Input, LoadingIndicator, Markdown, Static
 
+from jobetl_agent import conversation
 from jobetl_agent.config import AgentSettings
 from jobetl_agent.security import REDACTED_SECRET
 from jobetl_agent.tui import JobETLAgentApp, parse_args
@@ -44,10 +45,10 @@ def test_tui_submits_turn_renders_markdown_and_tracks_thread(
     configs: list[dict] = []
 
     class FakeGraph:
-        def invoke(self, payload, config=None):
+        def stream(self, payload, config=None, stream_mode="messages"):
             configs.append(config)
             text = payload["messages"][0].content
-            return {"messages": [AIMessage(content=f"## Answer\n\n**{text}**")]}
+            yield AIMessageChunk(content=f"## Answer\n\n**{text}**"), {"langgraph_node": "agent"}
 
     settings = _settings(monkeypatch)
     app = JobETLAgentApp(settings, FakeGraph(), tracer=None, thread_id="test-thread")
@@ -96,11 +97,11 @@ def test_tui_redacts_turn_errors_and_recovers(monkeypatch: pytest.MonkeyPatch) -
     calls: list[int] = []
 
     class FlakyGraph:
-        def invoke(self, payload, config=None):
+        def stream(self, payload, config=None, stream_mode="messages"):
             calls.append(1)
             if len(calls) == 1:
                 raise ValueError("boom with sk-deepseek-test")
-            return {"messages": [AIMessage(content="recovered **ok**")]}
+            yield AIMessageChunk(content="recovered **ok**"), {"langgraph_node": "agent"}
 
     settings = _settings(monkeypatch)
     app = JobETLAgentApp(settings, FlakyGraph(), tracer=None, thread_id="t1")
@@ -137,10 +138,10 @@ def test_tui_worker_keeps_app_responsive_during_slow_turn(
     release = threading.Event()
 
     class SlowGraph:
-        def invoke(self, payload, config=None):
+        def stream(self, payload, config=None, stream_mode="messages"):
             started.set()
             release.wait(5)
-            return {"messages": [AIMessage(content="slow done")]}
+            yield AIMessageChunk(content="slow done"), {"langgraph_node": "agent"}
 
     settings = _settings(monkeypatch)
     app = JobETLAgentApp(settings, SlowGraph(), tracer=None, thread_id="slow-thread")
@@ -172,13 +173,220 @@ def test_tui_worker_keeps_app_responsive_during_slow_turn(
         release.set()
 
 
+def test_tui_captures_thread_at_submit_before_worker_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configs: list[dict] = []
+
+    class FakeGraph:
+        def stream(self, payload, config=None, stream_mode="messages"):
+            configs.append(config)
+            yield AIMessageChunk(content="ok"), {"langgraph_node": "agent"}
+
+    settings = _settings(monkeypatch)
+    app = JobETLAgentApp(settings, FakeGraph(), tracer=None, thread_id="original")
+    captured: dict = {}
+
+    def fake_run_worker(work, **kwargs):
+        captured["work"] = work
+
+    monkeypatch.setattr(app, "run_worker", fake_run_worker)
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            prompt = app.query_one("#prompt", Input)
+            prompt.focus()
+            prompt.value = "question"
+            await pilot.press("enter")
+            assert "work" in captured
+
+            # Switch threads before the deferred worker coroutine runs.
+            await pilot.press("ctrl+n")
+            assert app.thread_id != "original"
+
+            await captured["work"]
+            await _wait_for(pilot, lambda: any("ok" in s for s in _markdown_sources(app)))
+            assert configs[0]["configurable"]["thread_id"] == "original"
+
+    asyncio.run(scenario())
+
+
+def test_tui_restores_spinner_after_interim_text_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tool_release = threading.Event()
+
+    class ResetGraph:
+        def stream(self, payload, config=None, stream_mode="messages"):
+            yield AIMessageChunk(content="interim text"), {"langgraph_node": "agent"}
+            yield (
+                AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {
+                            "name": "get_job",
+                            "args": "{}",
+                            "id": "call-1",
+                            "index": 0,
+                            "type": "tool_call_chunk",
+                        }
+                    ],
+                ),
+                {"langgraph_node": "agent"},
+            )
+            tool_release.wait(5)
+            yield (
+                ToolMessage(content="{}", tool_call_id="call-1", name="get_job"),
+                {"langgraph_node": "tools"},
+            )
+            yield AIMessageChunk(content="final"), {"langgraph_node": "agent"}
+
+    settings = _settings(monkeypatch)
+    app = JobETLAgentApp(settings, ResetGraph(), tracer=None, thread_id="reset-thread")
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            prompt = app.query_one("#prompt", Input)
+            prompt.focus()
+            prompt.value = "explain"
+            await pilot.press("enter")
+
+            await _wait_for(
+                pilot,
+                lambda: "calling get_job" in str(app.query_one(".thinking-text", Static).render()),
+            )
+            spinner = app.query_one(LoadingIndicator)
+            assert spinner.display is True
+            assert any(source == "" for source in _markdown_sources(app))
+            assert not any("interim text" in source for source in _markdown_sources(app))
+
+            tool_release.set()
+            await _wait_for(
+                pilot,
+                lambda: any("final" in s for s in _markdown_sources(app)),
+            )
+            assert len(app.query(LoadingIndicator)) == 0
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        tool_release.set()
+
+
+def test_stream_turn_emits_tool_and_token_events_and_resets_intermediate_text() -> None:
+    events: list[tuple[str, str]] = []
+
+    class StreamGraph:
+        def stream(self, payload, config=None, stream_mode="messages"):
+            yield AIMessageChunk(content="thinking out loud"), {"langgraph_node": "agent"}
+            yield (
+                AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {
+                            "name": "count_jobs",
+                            "args": "{}",
+                            "id": "call-1",
+                            "index": 0,
+                            "type": "tool_call_chunk",
+                        }
+                    ],
+                ),
+                {"langgraph_node": "agent"},
+            )
+            yield (
+                ToolMessage(content="{}", tool_call_id="call-1", name="count_jobs"),
+                {"langgraph_node": "tools"},
+            )
+            yield AIMessageChunk(content="final "), {"langgraph_node": "agent"}
+            yield AIMessageChunk(content="answer"), {"langgraph_node": "agent"}
+
+    result = conversation.stream_turn(
+        StreamGraph(), "t1", "how many?", None, lambda kind, data="": events.append((kind, data))
+    )
+    assert result == "final answer"
+    assert ("reset", "") in events
+    assert ("tool_call", "count_jobs") in events
+    assert ("tool_done", "count_jobs") in events
+    assert events[-1] == ("token", "final answer")
+
+
+def test_tui_streams_tokens_and_shows_thinking_spinner(monkeypatch: pytest.MonkeyPatch) -> None:
+    tool_release = threading.Event()
+    partial_release = threading.Event()
+
+    class StreamingGraph:
+        def stream(self, payload, config=None, stream_mode="messages"):
+            yield (
+                AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {
+                            "name": "search_jobs",
+                            "args": "{}",
+                            "id": "call-1",
+                            "index": 0,
+                            "type": "tool_call_chunk",
+                        }
+                    ],
+                ),
+                {"langgraph_node": "agent"},
+            )
+            tool_release.wait(5)
+            yield (
+                ToolMessage(content="[]", tool_call_id="call-1", name="search_jobs"),
+                {"langgraph_node": "tools"},
+            )
+            yield AIMessageChunk(content="Partial "), {"langgraph_node": "agent"}
+            partial_release.wait(5)
+            yield AIMessageChunk(content="answer **done**"), {"langgraph_node": "agent"}
+
+    settings = _settings(monkeypatch)
+    app = JobETLAgentApp(settings, StreamingGraph(), tracer=None, thread_id="stream-thread")
+
+    def thinking_text() -> str:
+        widgets = app.query(".thinking-text")
+        return " ".join(str(widget.render()) for widget in widgets)
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            prompt = app.query_one("#prompt", Input)
+            prompt.focus()
+            prompt.value = "stream please"
+            await pilot.press("enter")
+
+            await _wait_for(pilot, lambda: "calling search_jobs" in thinking_text())
+            assert len(app.query(LoadingIndicator)) == 1
+            tool_release.set()
+
+            await _wait_for(
+                pilot,
+                lambda: any(source == "Partial " for source in _markdown_sources(app)),
+            )
+            assert not any("done" in source for source in _markdown_sources(app))
+            partial_release.set()
+
+            await _wait_for(
+                pilot,
+                lambda: any("Partial answer **done**" in s for s in _markdown_sources(app)),
+            )
+            assert len(app.query(LoadingIndicator)) == 0
+            assert not prompt.disabled
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        tool_release.set()
+        partial_release.set()
+
+
 def test_tui_wires_langfuse_handler_and_session(monkeypatch: pytest.MonkeyPatch) -> None:
     configs: list[dict] = []
 
     class FakeGraph:
-        def invoke(self, payload, config=None):
+        def stream(self, payload, config=None, stream_mode="messages"):
             configs.append(config)
-            return {"messages": [AIMessage(content="ok")]}
+            yield AIMessageChunk(content="ok"), {"langgraph_node": "agent"}
 
     import langfuse.langchain
 
