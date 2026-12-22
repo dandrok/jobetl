@@ -82,12 +82,9 @@ def _serialize_row(row: dict[str, Any]) -> dict[str, Any]:
     return serialized
 
 
-def search_jobs(database_url: str, filters: JobFilters | None = None) -> list[dict[str, Any]]:
-    """Return slim job rows matching filters, best matches first."""
-    active = filters or JobFilters()
+def _build_where(active: JobFilters) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
-
     if active.profile is not None:
         clauses.append("profile = %s")
         params.append(active.profile)
@@ -120,8 +117,14 @@ def search_jobs(database_url: str, filters: JobFilters | None = None) -> list[di
             "OR COALESCE(offer_markdown, '') ILIKE %s ESCAPE '\\')"
         )
         params.extend([pattern, pattern, pattern, pattern])
-
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where, params
+
+
+def search_jobs(database_url: str, filters: JobFilters | None = None) -> list[dict[str, Any]]:
+    """Return slim job rows matching filters, best matches first."""
+    active = filters or JobFilters()
+    where, params = _build_where(active)
     query = (
         f"SELECT {', '.join(SLIM_COLUMNS)} FROM public.jobs{where} "
         "ORDER BY match_score DESC NULLS LAST, posted_at DESC NULLS LAST, created_at DESC "
@@ -132,6 +135,16 @@ def search_jobs(database_url: str, filters: JobFilters | None = None) -> list[di
     with open_connection(database_url, autocommit=True) as conn:
         rows = conn.execute(query, params).fetchall()
     return [_serialize_row(dict(row)) for row in rows]
+
+
+def count_jobs(database_url: str, filters: JobFilters | None = None) -> int:
+    """Return the exact number of jobs matching filters (limit is ignored)."""
+    active = filters or JobFilters()
+    where, params = _build_where(active)
+    query = f"SELECT count(*) AS total FROM public.jobs{where}"
+    with open_connection(database_url, autocommit=True) as conn:
+        row = conn.execute(query, params).fetchone()
+    return int(row["total"]) if row is not None else 0
 
 
 def get_job(database_url: str, external_id: str) -> dict[str, Any] | None:

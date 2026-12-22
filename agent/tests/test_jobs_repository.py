@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 import psycopg
 import pytest
 
-from jobetl_agent.jobs_repository import JobFilters, get_job, search_jobs
+from jobetl_agent.jobs_repository import JobFilters, count_jobs, get_job, search_jobs
 
 PREFIX = "__agenttest__"
 SOURCE = "agenttest-source"
@@ -171,6 +171,13 @@ def test_search_jobs_limit_and_text_search(db_url: str) -> None:
 def test_search_jobs_escapes_like_wildcards(db_url: str) -> None:
     rows = search_jobs(db_url, JobFilters(source=SOURCE, company="Acme_100%"))
     assert [row["external_id"] for row in rows] == [PREFIX + "a"]
+
+
+def test_count_jobs_applies_same_filters_without_limit(db_url: str) -> None:
+    assert count_jobs(db_url, JobFilters(source=SOURCE, limit=1)) == 4
+    assert count_jobs(db_url, JobFilters(source=SOURCE, profile="ai", min_score=0.85)) == 1
+    assert count_jobs(db_url, JobFilters(source=SOURCE, applied=True, limit=1)) == 1
+    assert count_jobs(db_url, JobFilters(source=SOURCE, text="no-such-token")) == 0
 
 
 def test_get_job_returns_full_row_or_none(db_url: str) -> None:

@@ -15,7 +15,9 @@ DATA MODEL
 RULES
 1. Use tools for all facts about jobs. Never invent `external_id`s, scores, companies, \
 dates, salary numbers, or listing details. If a search returns nothing, say so.
-2. Use `search_jobs` for lists/filters and `get_job` when details or full text matter.
+2. Use `search_jobs` for lists/filters, `count_jobs` for exact totals/counts, and `get_job` \
+when details or full text matter. `search_jobs` is capped at 25 rows, so never present its \
+row count as the total — call `count_jobs` with the same filters instead.
 3. For pros/cons or fit questions: first call `get_job` for the full listing and \
 `get_profile_brief` for the matching profile, then base your answer on evidence in the \
 listing compared with the brief. Clearly separate supporting evidence from gaps/risks. \

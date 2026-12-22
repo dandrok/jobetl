@@ -9,12 +9,12 @@ from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
 
 from jobetl_agent.config import AgentSettings, get_database_url
-from jobetl_agent.jobs_repository import JobFilters, get_job, search_jobs
+from jobetl_agent.jobs_repository import JobFilters, count_jobs, get_job, search_jobs
 from jobetl_agent.profile_briefs import load_profile_brief
 from jobetl_agent.security import collect_secret_values, safe_error_message
 
 
-class SearchJobsArgs(BaseModel):
+class JobFilterArgs(BaseModel):
     profile: Literal["software", "ai"] | None = Field(
         default=None, description="Job profile lane: software or ai."
     )
@@ -37,7 +37,14 @@ class SearchJobsArgs(BaseModel):
         default=None,
         description="Case-insensitive substring across title, company, summary and listing text.",
     )
+
+
+class SearchJobsArgs(JobFilterArgs):
     limit: int = Field(default=10, ge=1, le=25, description="Max rows to return (1-25).")
+
+
+class CountJobsArgs(JobFilterArgs):
+    pass
 
 
 class GetJobArgs(BaseModel):
@@ -96,6 +103,38 @@ def build_tools(settings: AgentSettings) -> list[BaseTool]:
         except Exception as error:
             return _error(error)
 
+    @tool("count_jobs", args_schema=CountJobsArgs)
+    def count_jobs_tool(
+        profile: Literal["software", "ai"] | None = None,
+        min_score: float | None = None,
+        max_score: float | None = None,
+        status: str | None = None,
+        applied: bool | None = None,
+        not_interested: bool | None = None,
+        source: str | None = None,
+        company: str | None = None,
+        text: str | None = None,
+    ) -> str:
+        """Count all stored jobs matching optional filters; returns the exact total."""
+        try:
+            total = count_jobs(
+                database_url,
+                JobFilters(
+                    profile=profile,
+                    min_score=min_score,
+                    max_score=max_score,
+                    status=status,
+                    applied=applied,
+                    not_interested=not_interested,
+                    source=source,
+                    company=company,
+                    text=text,
+                ),
+            )
+            return _dump({"count": total})
+        except Exception as error:
+            return _error(error)
+
     @tool("get_job", args_schema=GetJobArgs)
     def get_job_tool(external_id: str) -> str:
         """Fetch one job's full details, including the complete offer markdown."""
@@ -115,4 +154,4 @@ def build_tools(settings: AgentSettings) -> list[BaseTool]:
         except Exception as error:
             return _error(error)
 
-    return [search_jobs_tool, get_job_tool, get_profile_brief_tool]
+    return [search_jobs_tool, count_jobs_tool, get_job_tool, get_profile_brief_tool]

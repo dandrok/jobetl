@@ -166,8 +166,9 @@ uv run python -m jobetl_agent.cli chat --thread cli
 uv run python -m jobetl_agent.cli chat --new-thread
 ```
 
-- **Tools (read-only):** `search_jobs` (slim rows, never `offer_markdown`), `get_job`
-  (full markdown), `get_profile_brief` (allowlisted `cv.md` / `cv-ai.md`).
+- **Tools (read-only):** `search_jobs` (slim rows, never `offer_markdown`), `count_jobs`
+  (exact totals with the same filters), `get_job` (full markdown), `get_profile_brief`
+  (allowlisted `cv.md` / `cv-ai.md`).
 - **Memory:** conversation threads are persisted in Postgres in the `langgraph` schema
   (`LANGGRAPH_SCHEMA` override allowed).
 - **Env:** uses `DATABASE_URL`, `DEEPSEEK_API_KEY`, optional `AGENT_MODEL`

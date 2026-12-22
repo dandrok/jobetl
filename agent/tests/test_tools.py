@@ -25,7 +25,7 @@ def _by_name(settings: AgentSettings) -> dict:
 
 def test_build_tools_exposes_expected_names(monkeypatch: pytest.MonkeyPatch) -> None:
     tools = _by_name(_settings(monkeypatch))
-    assert set(tools) == {"search_jobs", "get_job", "get_profile_brief"}
+    assert set(tools) == {"search_jobs", "count_jobs", "get_job", "get_profile_brief"}
 
 
 def test_search_jobs_serializes_rows(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -37,6 +37,24 @@ def test_search_jobs_serializes_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     tool = _by_name(_settings(monkeypatch))["search_jobs"]
     result = json.loads(tool.invoke({"profile": "ai", "limit": 3}))
     assert result == [{"external_id": "x1", "title": "AI", "limit": 3}]
+
+
+def test_count_jobs_returns_exact_count_and_passes_filters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list = []
+
+    def fake_count(url, filters):
+        seen.append(filters)
+        return 16128
+
+    monkeypatch.setattr(tools_module, "count_jobs", fake_count)
+    tool = _by_name(_settings(monkeypatch))["count_jobs"]
+    result = json.loads(tool.invoke({"profile": "ai", "min_score": 0.8, "applied": False}))
+    assert result == {"count": 16128}
+    assert seen[0].profile == "ai"
+    assert seen[0].min_score == 0.8
+    assert seen[0].applied is False
 
 
 def test_tool_errors_are_redacted(monkeypatch: pytest.MonkeyPatch) -> None:
