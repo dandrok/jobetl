@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
 
-from jobetl_agent import cli
+from jobetl_agent import cli, conversation
 from jobetl_agent.config import AgentSettings
 
 
@@ -53,7 +53,7 @@ def test_run_chat_loop_and_config(monkeypatch: pytest.MonkeyPatch) -> None:
     assert outputs == ["[thread] t1", "**answer**"]
     assert len(configs) == 1
     assert configs[0]["configurable"] == {"thread_id": "t1"}
-    assert configs[0]["recursion_limit"] == cli.RECURSION_LIMIT
+    assert configs[0]["recursion_limit"] == conversation.RECURSION_LIMIT
     assert "callbacks" not in configs[0]
 
 
@@ -127,8 +127,8 @@ def test_final_ai_text_does_not_fall_back_to_older_answer() -> None:
             AIMessage(content=""),
         ]
     }
-    assert cli._final_ai_text(result) == "(no response)"
-    assert cli._final_ai_text({"messages": [AIMessage(content="latest")]}) == "latest"
+    assert conversation.final_ai_text(result) == "(no response)"
+    assert conversation.final_ai_text({"messages": [AIMessage(content="latest")]}) == "latest"
 
 
 def test_run_chat_repairs_interrupted_tool_exchange(monkeypatch: pytest.MonkeyPatch) -> None:

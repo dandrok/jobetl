@@ -10,6 +10,7 @@ dependencies = [
     "langgraph-checkpoint-postgres>=3.3.0",
     "psycopg[binary]>=3.3.10",
     "pydantic-settings>=2.16.4",
+    "textual>=8.2.8",
 ]
 
 [dependency-groups]
