@@ -152,6 +152,47 @@ The same holds when the exporter itself refuses to start.
 that, and `@opentelemetry/sdk-node` is held on the `0.223.x` line so the bundled OTLP exporter
 stays inside the same range. Bump them together, not one at a time.
 
+## Python Job Agent (v1)
+
+`agent/` is a Python 3.15 LangGraph assistant for chatting with the stored jobs. v1 answers
+read-only questions over `public.jobs` (search/filter, exact counts, fetch full listing) and
+explains fit pros/cons against `cv.md` / `cv-ai.md`.
+
+Preferred interface — Textual TUI with rendered Markdown answers:
+
+```bash
+cd agent
+uv sync
+uv run python -m jobetl_agent.tui --thread cli
+# fresh conversation:
+uv run python -m jobetl_agent.tui --new-thread
+```
+
+The TUI streams DeepSeek tokens into a live Markdown widget while showing an animated spinner
+and tool-progress status (`calling search_jobs…`). Keys: `/new` (or `Ctrl+N`) starts a new
+thread, `Ctrl+Q` quits, `/quit`/`exit` also exit. A plain line-based CLI remains available:
+`uv run python -m jobetl_agent.cli chat --new-thread`.
+
+- **Tools (read-only):** `search_jobs` (slim rows, never `offer_markdown`), `count_jobs`
+  (exact totals with the same filters), `get_job` (full markdown), `get_profile_brief`
+  (allowlisted `cv.md` / `cv-ai.md`).
+- **Memory:** conversation threads are persisted in Postgres in the `langgraph` schema
+  (`LANGGRAPH_SCHEMA` override allowed).
+- **Env:** uses `DATABASE_URL`, `DEEPSEEK_API_KEY`, optional `AGENT_MODEL`
+  (default `deepseek-flash`), plus the same `LANGFUSE_*` variables as the scoring pipeline.
+  For the GCP VM set `LANGFUSE_BASE_URL=https://cloud.langfuse.com` explicitly — the
+  agent config defaults to the local stack URL.
+- **Secret safety:** settings render secrets masked; errors/logs scrub collected secrets
+  (including DB passwords in URL query parameters); config fails soft when Langfuse is off or
+  misconfigured. The Langfuse client masks secret values and replaces `cv.md` / `cv-ai.md`
+  content with `[REDACTED_PROFILE_BRIEF]` before export (raw and JSON-escaped forms are
+  scrubbed regardless of whether the collector is local or Cloud).
+- **Tests:** `cd agent && uv run pytest -q && uv run ruff check src tests` (includes headless
+  Textual `Pilot` tests for the TUI).
+- **Local vs GCP:** the laptop has IPv4 so Langfuse Cloud export works locally. An IPv6-only GCP
+  VM cannot reach `cloud.langfuse.com` (no AAAA record) — keep `LANGFUSE_TRACING=false` there,
+  or run the agent locally against a synced copy of `public.jobs`.
+
 ## Quick Setup
 
 1. Install dependencies:
