@@ -100,6 +100,28 @@ def test_start_tracing_passes_keys_and_scrubbing_mask(
     assert masked["nested"] == [REDACTED_PROFILE_BRIEF]
 
 
+def test_start_tracing_status_hides_url_credentials(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr("langfuse.Langfuse", FakeClient)
+    settings = _settings(
+        monkeypatch,
+        LANGFUSE_TRACING="true",
+        LANGFUSE_PUBLIC_KEY="pk-lf-test",
+        LANGFUSE_SECRET_KEY="sk-lf-test",
+        LANGFUSE_BASE_URL="https://user:pass@langfuse.example:8443/prefix/?token=secret",
+    )
+    assert tracing.start_tracing(settings) is not None
+    out = capsys.readouterr().out
+    assert "https://langfuse.example:8443/prefix" in out
+    for leaked in ("user", "pass", "token", "secret"):
+        assert leaked not in out
+
+
 def test_start_tracing_fails_soft_and_redacts_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

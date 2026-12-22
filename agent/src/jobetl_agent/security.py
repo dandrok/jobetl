@@ -90,6 +90,12 @@ def make_mask(*, secret_values: list[str], profile_texts: list[str]):
             return {key: _scrub(item) for key, item in value.items()}
         if isinstance(value, (list, tuple)):
             return [_scrub(item) for item in value]
+        model_dump = getattr(value, "model_dump", None)
+        if callable(model_dump):
+            try:
+                return _scrub(model_dump())
+            except Exception:
+                return value
         return value
 
     def mask(*, data: Any, **_: Any) -> Any:

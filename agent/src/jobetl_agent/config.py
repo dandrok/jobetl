@@ -27,6 +27,7 @@ class AgentSettings(BaseSettings):
         env_file=_REPO_ENV_PATH,
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     database_url: SecretStr

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from pydantic import BaseModel, ValidationError
 
 from jobetl_agent.config import AgentSettings, get_database_url
 from jobetl_agent.security import (
@@ -31,6 +32,16 @@ def test_settings_repr_hides_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "dbpass" not in text
     assert "sk-deepseek" not in text
     assert "sk-langfuse" not in text
+
+
+def test_settings_validation_errors_hide_raw_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgres://u:pw@h/db")
+    monkeypatch.setenv("LANGFUSE_TRACING", "raw-secret-boolean-value")
+    with pytest.raises(ValidationError) as exc_info:
+        AgentSettings(_env_file=None)  # type: ignore[call-arg]
+    message = str(exc_info.value)
+    assert "raw-secret-boolean-value" not in message
+    assert "postgres://u:pw@h/db" not in message
 
 
 def test_get_database_url_strips_secret_value(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -69,6 +80,24 @@ def test_collect_secret_values_tolerates_malformed_url(monkeypatch: pytest.Monke
     settings = _settings(monkeypatch, db_url="postgres://u:pw@[broken/db")
     secrets = collect_secret_values(settings)
     assert "postgres://u:pw@[broken/db" in secrets
+
+
+def test_make_mask_scrubs_pydantic_model_payloads() -> None:
+    class Payload(BaseModel):
+        text: str
+        nested: dict[str, str]
+
+    mask = make_mask(secret_values=["sk-test"], profile_texts=["SECRET CV"])
+    masked = mask(
+        data=Payload(
+            text="uses sk-test",
+            nested={"prompt": "CV is SECRET CV and sk-test"},
+        )
+    )
+    assert masked == {
+        "text": f"uses {REDACTED_SECRET}",
+        "nested": {"prompt": f"CV is {REDACTED_PROFILE_BRIEF} and {REDACTED_SECRET}"},
+    }
 
 
 def test_make_mask_scrubs_json_escaped_brief() -> None:

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
+from contextlib import contextmanager
 
 import pytest
 from langchain_core.messages import AIMessageChunk, ToolMessage
 from textual.widgets import Input, LoadingIndicator, Markdown, Static
 
-from jobetl_agent import conversation
+from jobetl_agent import conversation, tui
 from jobetl_agent.config import AgentSettings
 from jobetl_agent.security import REDACTED_SECRET
 from jobetl_agent.tui import JobETLAgentApp, parse_args
@@ -255,8 +257,9 @@ def test_tui_restores_spinner_after_interim_text_reset(
                 pilot,
                 lambda: "calling get_job" in str(app.query_one(".thinking-text", Static).render()),
             )
-            spinner = app.query_one(LoadingIndicator)
-            assert spinner.display is True
+            thinking_row = app.query_one(".thinking-row")
+            assert thinking_row.display is True
+            assert len(app.query(LoadingIndicator)) == 1
             assert any(source == "" for source in _markdown_sources(app))
             assert not any("interim text" in source for source in _markdown_sources(app))
 
@@ -378,6 +381,101 @@ def test_tui_streams_tokens_and_shows_thinking_spinner(monkeypatch: pytest.Monke
     finally:
         tool_release.set()
         partial_release.set()
+
+
+def test_tui_ctrl_q_stops_active_stream_and_marks_turn_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class LongGraph:
+        def stream(self, payload, config=None, stream_mode="messages"):
+            for index in range(500):
+                yield AIMessageChunk(content=f"x{index}"), {"langgraph_node": "agent"}
+                time.sleep(0.005)
+
+    settings = _settings(monkeypatch)
+    app = JobETLAgentApp(settings, LongGraph(), tracer=None, thread_id="long-thread")
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            prompt = app.query_one("#prompt", Input)
+            prompt.focus()
+            prompt.value = "long answer"
+            await pilot.press("enter")
+            await _wait_for(
+                pilot,
+                lambda: any("x0" in source for source in _markdown_sources(app)),
+            )
+            await pilot.press("ctrl+q")
+            # Check before the asyncio runner's shutdown joins executor threads.
+            assert app.wait_for_active_turn(timeout=2.0) is True
+
+    asyncio.run(scenario())
+    assert app._active_turn_stop is not None
+    assert app._active_turn_stop.is_set()
+
+
+def test_tui_main_wait_policy_for_checkpointer_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    def run_main(turn_finishes: bool) -> tuple[list[str], list[str], threading.Event]:
+        events: list[str] = []
+        tracing_events: list[str] = []
+        done_event = threading.Event()
+
+        @contextmanager
+        def fake_checkpointer(_settings):
+            try:
+                yield "checkpointer"
+            finally:
+                events.append("checkpointer_closed")
+
+        class FakeApp:
+            def __init__(self, settings, graph, *, tracer=None, thread_id="cli"):
+                self.thread_id = thread_id
+
+            def run(self) -> None:
+                events.append("run")
+
+            def request_turn_stop(self) -> None:
+                events.append("request_stop")
+
+            def wait_for_active_turn(self, timeout: float | None) -> bool:
+                events.append(f"wait:{timeout}")
+                if turn_finishes:
+                    done_event.set()
+                return turn_finishes
+
+            def active_turn_done_event(self) -> threading.Event:
+                return done_event
+
+        settings = _settings(monkeypatch)
+        monkeypatch.setattr(tui, "get_settings", lambda: settings)
+        monkeypatch.setattr(tui, "require_deepseek_api_key", lambda s: "sk-test")
+        monkeypatch.setattr(tui, "start_tracing", lambda s: object())
+        monkeypatch.setattr(tui, "open_checkpointer", fake_checkpointer)
+        monkeypatch.setattr(tui, "build_graph", lambda s, cp: "graph")
+        monkeypatch.setattr(tui, "JobETLAgentApp", FakeApp)
+        monkeypatch.setattr(tui, "flush_tracing", lambda c: tracing_events.append("flush"))
+        monkeypatch.setattr(tui, "shutdown_tracing", lambda c: tracing_events.append("shutdown"))
+
+        assert tui.main(["--thread", "t1"]) == 0
+        return events, tracing_events, done_event
+
+    finished_events, finished_tracing, _ = run_main(True)
+    assert finished_events == [
+        "run",
+        "request_stop",
+        "wait:5.0",
+        "checkpointer_closed",
+    ]
+    assert finished_tracing == ["flush", "shutdown"]
+
+    hanging_events, _, done_event = run_main(False)
+    assert "checkpointer_closed" not in hanging_events
+    assert "request_stop" in hanging_events
+    done_event.set()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and "checkpointer_closed" not in hanging_events:
+        time.sleep(0.01)
+    assert "checkpointer_closed" in hanging_events
 
 
 def test_tui_wires_langfuse_handler_and_session(monkeypatch: pytest.MonkeyPatch) -> None:

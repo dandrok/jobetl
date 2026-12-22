@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from threading import Event
 from typing import Any
 
 from langchain_core.messages import (
@@ -120,11 +121,13 @@ def stream_turn(
     text: str,
     handler: Any | None = None,
     on_event: Callable[[str, str], None] | None = None,
+    stop_event: Event | None = None,
 ) -> str:
     """Run one turn on the graph, streaming text/tool progress via on_event.
 
     Events: ("tool_call", name), ("tool_done", name), ("reset", ""), ("token", text).
     The synchronous graph stream is used because the Postgres checkpointer is sync.
+    Setting stop_event asks the loop to stop consuming the stream at the next chunk.
     """
     config = build_run_config(thread_id, handler)
     repair_unanswered_tool_calls(graph, config)
@@ -134,29 +137,45 @@ def stream_turn(
         if on_event is not None:
             on_event(kind, data)
 
-    for chunk, _meta in graph.stream(
+    if stop_event is not None and stop_event.is_set():
+        return "(no response)"
+
+    stream_iter = graph.stream(
         {"messages": [HumanMessage(content=text)]},
         config=config,
         stream_mode="messages",
-    ):
-        if isinstance(chunk, ToolMessage):
-            emit("tool_done", str(getattr(chunk, "name", None) or "tool"))
-            continue
-        if not isinstance(chunk, AIMessageChunk):
-            continue
-        if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
-            if parts:
-                parts.clear()
-                emit("reset")
-            emit("tool_call", _tool_call_name(chunk) or "")
-            continue
-        piece = _content_text(getattr(chunk, "content", ""))
-        if piece:
-            parts.append(piece)
-            emit("token", "".join(parts))
+    )
+    try:
+        for chunk, _meta in stream_iter:
+            if stop_event is not None and stop_event.is_set():
+                break
+            if isinstance(chunk, ToolMessage):
+                emit("tool_done", str(getattr(chunk, "name", None) or "tool"))
+                continue
+            if not isinstance(chunk, AIMessageChunk):
+                continue
+            if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
+                if parts:
+                    parts.clear()
+                    emit("reset")
+                emit("tool_call", _tool_call_name(chunk) or "")
+                continue
+            piece = _content_text(getattr(chunk, "content", ""))
+            if piece:
+                parts.append(piece)
+                emit("token", "".join(parts))
+    finally:
+        close = getattr(stream_iter, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
 
     if parts:
         return "".join(parts)
+    if stop_event is not None and stop_event.is_set():
+        return "(no response)"
     get_state = getattr(graph, "get_state", None)
     if callable(get_state):
         snapshot = get_state(config)

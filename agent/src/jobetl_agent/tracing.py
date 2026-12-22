@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from jobetl_agent.config import AgentSettings
 from jobetl_agent.profile_briefs import load_all_profile_briefs
@@ -30,6 +31,21 @@ def _read_secret(value: object) -> str:
     getter = getattr(value, "get_secret_value", None)
     raw = getter() if callable(getter) else str(value)
     return raw.strip()
+
+
+def _display_base_url(base_url: str) -> str:
+    """Render a base URL without credentials, query or fragment for status logs."""
+    try:
+        parts = urlsplit(base_url)
+        if not parts.scheme or not parts.hostname:
+            return "[configured base URL]"
+        host = parts.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+    except ValueError:
+        return "[configured base URL]"
 
 
 def plan_tracing(settings: AgentSettings) -> TracingPlan:
@@ -86,7 +102,7 @@ def start_tracing(settings: AgentSettings) -> Any | None:
         print(f"[LANGFUSE] tracing could not be armed: {type(error).__name__}: {message}")
         return None
 
-    print(f"[LANGFUSE] tracing enabled → {plan.base_url}")
+    print(f"[LANGFUSE] tracing enabled → {_display_base_url(plan.base_url)}")
     return client
 
 

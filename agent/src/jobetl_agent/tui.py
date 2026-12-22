@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import threading
 from collections.abc import Iterable
 from typing import Any
 from uuid import uuid4
@@ -73,6 +74,8 @@ class JobETLAgentApp(App[None]):
 
             self.handler = CallbackHandler()
         self._busy = False
+        self._active_turn_stop: threading.Event | None = None
+        self._active_turn_done: threading.Event | None = None
 
     def _status_text(self) -> str:
         tracing = "on" if self.tracer is not None else "off"
@@ -110,6 +113,23 @@ class JobETLAgentApp(App[None]):
         self._refresh_status()
         self.notify(f"New thread: {self.thread_id}")
 
+    def request_turn_stop(self) -> None:
+        if self._active_turn_stop is not None:
+            self._active_turn_stop.set()
+
+    def wait_for_active_turn(self, timeout: float | None) -> bool:
+        done = self._active_turn_done
+        if done is None:
+            return True
+        return done.wait(timeout)
+
+    def active_turn_done_event(self) -> threading.Event | None:
+        return self._active_turn_done
+
+    def action_quit(self) -> None:
+        self.request_turn_stop()
+        self.exit()
+
     async def _mount_message(
         self,
         markdown: str | None = None,
@@ -131,7 +151,7 @@ class JobETLAgentApp(App[None]):
             return
         lowered = text.lower()
         if lowered in {"exit", "quit", "/quit", "/exit"}:
-            self.exit()
+            self.action_quit()
             return
         if lowered == "/new":
             self.action_new_thread()
@@ -160,6 +180,10 @@ class JobETLAgentApp(App[None]):
 
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+        stop_event = threading.Event()
+        done_event = threading.Event()
+        self._active_turn_stop = stop_event
+        self._active_turn_done = done_event
 
         def on_event(kind: str, data: str = "") -> None:
             try:
@@ -170,10 +194,21 @@ class JobETLAgentApp(App[None]):
 
         def run() -> tuple[str | None, Exception | None]:
             try:
-                return stream_turn(self.graph, thread_id, text, self.handler, on_event), None
+                return (
+                    stream_turn(
+                        self.graph,
+                        thread_id,
+                        text,
+                        self.handler,
+                        on_event,
+                        stop_event,
+                    ),
+                    None,
+                )
             except Exception as error:
                 return None, error
             finally:
+                done_event.set()
                 try:
                     loop.call_soon_threadsafe(queue.put_nowait, ("__done__", ""))
                 except RuntimeError:
@@ -237,6 +272,18 @@ class JobETLAgentApp(App[None]):
         self._busy = False
 
 
+def _close_checkpointer_when_done(
+    checkpointer_cm: Any,
+    done_event: threading.Event | None,
+) -> None:
+    if done_event is not None:
+        done_event.wait()
+    try:
+        checkpointer_cm.__exit__(None, None, None)
+    except Exception:
+        pass
+
+
 def main(argv: Iterable[str] | None = None) -> int:
     args = parse_args(argv)
     secrets: list[str] = []
@@ -248,10 +295,29 @@ def main(argv: Iterable[str] | None = None) -> int:
         require_deepseek_api_key(settings)
         tracer = start_tracing(settings)
         thread_id = resolve_thread_id(args)
-        with open_checkpointer(settings) as checkpointer:
+        checkpointer_cm = open_checkpointer(settings)
+        checkpointer = checkpointer_cm.__enter__()
+        deferred_close = False
+        app: JobETLAgentApp | None = None
+        try:
             graph = build_graph(settings, checkpointer)
             app = JobETLAgentApp(settings, graph, tracer=tracer, thread_id=thread_id)
             app.run()
+        finally:
+            if app is not None:
+                app.request_turn_stop()
+                if not app.wait_for_active_turn(timeout=5.0):
+                    # Keep the manager alive until the worker exits so the shared
+                    # checkpointer connection is never closed under it.
+                    deferred_close = True
+                    threading.Thread(
+                        target=_close_checkpointer_when_done,
+                        args=(checkpointer_cm, app.active_turn_done_event()),
+                        name="jobetl-agent-checkpointer-close",
+                        daemon=True,
+                    ).start()
+            if not deferred_close:
+                checkpointer_cm.__exit__(None, None, None)
     except KeyboardInterrupt:
         pass
     except Exception as error:

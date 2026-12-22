@@ -235,6 +235,7 @@ def test_main_flushes_and_shuts_down_tracing_on_error(
 
     assert exit_code == 1
     assert events == ["flush", "shutdown"]
-    out = capsys.readouterr().out
-    assert "sk-deepseek-test" not in out
-    assert "[REDACTED_SECRET]" in out
+    captured = capsys.readouterr()
+    assert "sk-deepseek-test" not in captured.out
+    assert "sk-deepseek-test" not in captured.err
+    assert "[REDACTED_SECRET]" in captured.out

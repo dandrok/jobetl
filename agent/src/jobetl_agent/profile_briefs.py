@@ -28,6 +28,6 @@ def load_all_profile_briefs() -> dict[str, str]:
     for profile in PROFILE_BRIEF_FILES:
         try:
             briefs[profile] = load_profile_brief(profile)
-        except FileNotFoundError, OSError:
+        except OSError:
             continue
     return briefs
