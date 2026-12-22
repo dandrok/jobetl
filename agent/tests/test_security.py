@@ -71,6 +71,16 @@ def test_collect_secret_values_tolerates_malformed_url(monkeypatch: pytest.Monke
     assert "postgres://u:pw@[broken/db" in secrets
 
 
+def test_make_mask_scrubs_json_escaped_brief() -> None:
+    brief = 'Name: Alice\nRole: "engineer"\\path'
+    mask = make_mask(secret_values=["sk-test"], profile_texts=[brief])
+    serialized = json.dumps({"profile": "ai", "brief": brief})
+    masked = mask(data=serialized)
+    assert REDACTED_PROFILE_BRIEF in masked
+    assert "Alice" not in masked
+    assert "engineer" not in masked
+
+
 def test_make_mask_scrubs_brief_even_when_it_contains_a_secret() -> None:
     mask = make_mask(secret_values=["engineer"], profile_texts=["Name: Alice\nRole: engineer"])
     masked = mask(data={"prompt": "Name: Alice\nRole: engineer and engineer"})

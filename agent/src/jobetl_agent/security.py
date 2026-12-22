@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -52,10 +53,28 @@ def redact_text(text: str, secret_values: list[str]) -> str:
     return result
 
 
+def _mask_variants(value: str) -> list[str]:
+    """Raw text plus JSON-escaped copies, since tool results serialize briefs with json.dumps."""
+    variants = {value}
+    for ensure_ascii in (False, True):
+        escaped = json.dumps(value, ensure_ascii=ensure_ascii)[1:-1]
+        if escaped:
+            variants.add(escaped)
+    return [item for item in variants if item]
+
+
 def make_mask(*, secret_values: list[str], profile_texts: list[str]):
     """Build a Langfuse mask callback that scrubs secrets and CV brief content."""
-    secrets = sorted({s for s in secret_values if s}, key=len, reverse=True)
-    profiles = sorted({p for p in profile_texts if p}, key=len, reverse=True)
+    secrets = sorted(
+        {variant for secret in secret_values if secret for variant in _mask_variants(secret)},
+        key=len,
+        reverse=True,
+    )
+    profiles = sorted(
+        {variant for profile in profile_texts if profile for variant in _mask_variants(profile)},
+        key=len,
+        reverse=True,
+    )
 
     def _scrub(value: Any) -> Any:
         if isinstance(value, str):
