@@ -27,3 +27,13 @@ node_modules.prev
 
 # local-only push-deploy (never commit; see ops/deploy-local.example.sh)
 scripts/deploy.local.sh
+
+# Python agent environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
