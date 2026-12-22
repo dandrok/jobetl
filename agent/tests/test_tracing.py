@@ -122,6 +122,29 @@ def test_start_tracing_status_hides_url_credentials(
         assert leaked not in out
 
 
+def test_start_tracing_stays_off_when_brief_cannot_be_loaded(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    created: list[dict] = []
+    monkeypatch.setattr("langfuse.Langfuse", lambda **kwargs: created.append(kwargs))
+
+    def fail() -> dict[str, str]:
+        raise FileNotFoundError("Profile brief not found for 'ai': cv-ai.md")
+
+    monkeypatch.setattr(tracing, "load_all_profile_briefs", fail)
+    settings = _settings(
+        monkeypatch,
+        LANGFUSE_TRACING="true",
+        LANGFUSE_PUBLIC_KEY="pk-lf-test",
+        LANGFUSE_SECRET_KEY="sk-lf-test",
+    )
+    assert tracing.start_tracing(settings) is None
+    assert created == []
+    output = capsys.readouterr().out
+    assert "tracing stays off" in output
+    assert "cv-ai.md" in output
+
+
 def test_start_tracing_fails_soft_and_redacts_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

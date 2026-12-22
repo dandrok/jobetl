@@ -23,11 +23,9 @@ def load_profile_brief(profile: str) -> str:
 
 
 def load_all_profile_briefs() -> dict[str, str]:
-    """Return readable briefs keyed by profile (used for trace masking)."""
-    briefs: dict[str, str] = {}
-    for profile in PROFILE_BRIEF_FILES:
-        try:
-            briefs[profile] = load_profile_brief(profile)
-        except OSError:
-            continue
-    return briefs
+    """Return every profile brief required for masking.
+
+    Raises OSError when any brief cannot be read: tracing must not start with an
+    incomplete mask, or a later `get_profile_brief` call could leak CV text into a trace.
+    """
+    return {profile: load_profile_brief(profile) for profile in PROFILE_BRIEF_FILES}

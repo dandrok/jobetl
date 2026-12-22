@@ -31,9 +31,19 @@ def test_load_profile_brief_raises_when_file_missing(
         profile_briefs.load_profile_brief("software")
 
 
-def test_load_all_profile_briefs_skips_missing(
+def test_load_all_profile_briefs_raises_when_any_missing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     (tmp_path / "cv.md").write_text("SW", encoding="utf-8")
     monkeypatch.setattr(profile_briefs, "_REPO_ROOT", tmp_path)
-    assert profile_briefs.load_all_profile_briefs() == {"software": "SW"}
+    with pytest.raises(FileNotFoundError, match="ai"):
+        profile_briefs.load_all_profile_briefs()
+
+
+def test_load_all_profile_briefs_returns_every_brief(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "cv.md").write_text("SW", encoding="utf-8")
+    (tmp_path / "cv-ai.md").write_text("AI", encoding="utf-8")
+    monkeypatch.setattr(profile_briefs, "_REPO_ROOT", tmp_path)
+    assert profile_briefs.load_all_profile_briefs() == {"software": "SW", "ai": "AI"}

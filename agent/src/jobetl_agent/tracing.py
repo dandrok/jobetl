@@ -85,6 +85,16 @@ def start_tracing(settings: AgentSettings) -> Any | None:
     secret_values: list[str] = []
     try:
         secret_values = collect_secret_values(settings)
+        profile_texts = list(load_all_profile_briefs().values())
+    except OSError as error:
+        message = redact_text(str(error), secret_values)
+        print(
+            "[LANGFUSE] tracing stays off because a profile brief could not be loaded: "
+            f"{type(error).__name__}: {message}"
+        )
+        return None
+
+    try:
         from langfuse import Langfuse
 
         client = Langfuse(
@@ -94,7 +104,7 @@ def start_tracing(settings: AgentSettings) -> Any | None:
             tracing_enabled=True,
             mask=make_mask(
                 secret_values=secret_values,
-                profile_texts=list(load_all_profile_briefs().values()),
+                profile_texts=profile_texts,
             ),
         )
     except Exception as error:  # fail-soft: a broken exporter must not abort the chat
