@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from jobetl_agent.config import AgentSettings
+from jobetl_agent.cv.assets import load_optional_mask_texts
 from jobetl_agent.profile_briefs import load_all_profile_briefs
 from jobetl_agent.security import collect_secret_values, make_mask, redact_text
 
@@ -86,10 +87,11 @@ def start_tracing(settings: AgentSettings) -> Any | None:
     try:
         secret_values = collect_secret_values(settings)
         profile_texts = list(load_all_profile_briefs().values())
-    except OSError as error:
+        profile_texts.extend(load_optional_mask_texts(settings.cv_assets_dir))
+    except (OSError, UnicodeError) as error:
         message = redact_text(str(error), secret_values)
         print(
-            "[LANGFUSE] tracing stays off because a profile brief could not be loaded: "
+            "[LANGFUSE] tracing stays off because a profile or CV brief could not be loaded: "
             f"{type(error).__name__}: {message}"
         )
         return None

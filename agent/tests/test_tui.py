@@ -508,3 +508,91 @@ def test_tui_wires_langfuse_handler_and_session(monkeypatch: pytest.MonkeyPatch)
             assert configs[0]["metadata"]["langfuse_session_id"] == "session-1"
 
     asyncio.run(scenario())
+
+
+def test_stream_turn_handles_multimode_custom_status_and_recursion_limit() -> None:
+    events: list[tuple[str, str]] = []
+    seen_modes: list = []
+
+    class MultiModeGraph:
+        def stream(self, payload, config=None, stream_mode=None):
+            seen_modes.append((stream_mode, config["recursion_limit"]))
+            yield ("custom", {"status": "drafting CV (attempt 1/2)…"})
+            yield ("messages", (AIMessageChunk(content="done"), {"langgraph_node": "agent"}))
+
+    result = conversation.stream_turn(
+        MultiModeGraph(),
+        "t1",
+        "make cv",
+        None,
+        lambda kind, data="": events.append((kind, data)),
+    )
+    assert result == "done"
+    assert seen_modes == [(["messages", "custom"], 25)]
+    assert events == [
+        ("status", "drafting CV (attempt 1/2)…"),
+        ("token", "done"),
+    ]
+
+
+def test_tui_displays_custom_status_updates(monkeypatch: pytest.MonkeyPatch) -> None:
+    tool_release = threading.Event()
+
+    class StatusGraph:
+        def stream(self, payload, config=None, stream_mode=None):
+            yield (
+                "messages",
+                (
+                    AIMessageChunk(
+                        content="",
+                        tool_call_chunks=[
+                            {
+                                "name": "create_tailored_cv",
+                                "args": "{}",
+                                "id": "call-1",
+                                "index": 0,
+                                "type": "tool_call_chunk",
+                            }
+                        ],
+                    ),
+                    {"langgraph_node": "agent"},
+                ),
+            )
+            yield ("custom", {"status": "rendering CV PDF/DOCX (attempt 1/2)…"})
+            tool_release.wait(5)
+            yield (
+                "messages",
+                (
+                    ToolMessage(content="{}", tool_call_id="call-1", name="create_tailored_cv"),
+                    {"langgraph_node": "tools"},
+                ),
+            )
+            yield ("messages", (AIMessageChunk(content="CV ready"), {"langgraph_node": "agent"}))
+
+    settings = _settings(monkeypatch)
+    app = JobETLAgentApp(settings, StatusGraph(), tracer=None, thread_id="status-thread")
+
+    def thinking_text() -> str:
+        return " ".join(str(widget.render()) for widget in app.query(".thinking-text"))
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            prompt = app.query_one("#prompt", Input)
+            prompt.focus()
+            prompt.value = "make cv"
+            await pilot.press("enter")
+
+            await _wait_for(
+                pilot,
+                lambda: "rendering CV PDF/DOCX (attempt 1/2)…" in thinking_text(),
+            )
+            tool_release.set()
+            await _wait_for(
+                pilot,
+                lambda: any("CV ready" in s for s in _markdown_sources(app)),
+            )
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        tool_release.set()

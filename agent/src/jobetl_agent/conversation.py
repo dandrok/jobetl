@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextvars import ContextVar
 from threading import Event
 from typing import Any
 
@@ -14,7 +15,14 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
-RECURSION_LIMIT = 10
+RECURSION_LIMIT = 25
+
+_active_stop_event: ContextVar[Event | None] = ContextVar("jobetl_active_stop_event", default=None)
+
+
+def get_active_stop_event() -> Event | None:
+    """Return the stop event bound to the current stream_turn call, if any."""
+    return _active_stop_event.get()
 
 
 def _content_text(content: Any) -> str:
@@ -115,6 +123,12 @@ def _tool_call_name(chunk: AIMessageChunk) -> str | None:
     return None
 
 
+def _unpack_stream_item(item: Any) -> tuple[str, Any]:
+    if isinstance(item, tuple) and len(item) == 2 and item[0] in ("messages", "custom"):
+        return str(item[0]), item[1]
+    return "messages", item
+
+
 def stream_turn(
     graph: Any,
     thread_id: str,
@@ -125,7 +139,8 @@ def stream_turn(
 ) -> str:
     """Run one turn on the graph, streaming text/tool progress via on_event.
 
-    Events: ("tool_call", name), ("tool_done", name), ("reset", ""), ("token", text).
+    Events: ("tool_call", name), ("tool_done", name), ("status", text), ("reset", ""),
+    ("token", text).
     The synchronous graph stream is used because the Postgres checkpointer is sync.
     Setting stop_event asks the loop to stop consuming the stream at the next chunk.
     """
@@ -140,15 +155,23 @@ def stream_turn(
     if stop_event is not None and stop_event.is_set():
         return "(no response)"
 
+    stop_token = _active_stop_event.set(stop_event) if stop_event is not None else None
     stream_iter = graph.stream(
         {"messages": [HumanMessage(content=text)]},
         config=config,
-        stream_mode="messages",
+        stream_mode=["messages", "custom"],
     )
     try:
-        for chunk, _meta in stream_iter:
+        for item in stream_iter:
             if stop_event is not None and stop_event.is_set():
                 break
+            mode, payload = _unpack_stream_item(item)
+            if mode == "custom":
+                status = payload.get("status") if isinstance(payload, dict) else payload
+                if status:
+                    emit("status", str(status))
+                continue
+            chunk, _meta = payload
             if isinstance(chunk, ToolMessage):
                 emit("tool_done", str(getattr(chunk, "name", None) or "tool"))
                 continue
@@ -165,6 +188,8 @@ def stream_turn(
                 parts.append(piece)
                 emit("token", "".join(parts))
     finally:
+        if stop_token is not None:
+            _active_stop_event.reset(stop_token)
         close = getattr(stream_iter, "close", None)
         if callable(close):
             try:

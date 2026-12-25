@@ -38,6 +38,8 @@ def build_graph(
         model = ChatDeepSeek(
             model=settings.agent_model,
             api_key=require_deepseek_api_key(settings),
+            timeout=60.0,
+            max_retries=2,
         )
     llm_with_tools = model.bind_tools(active_tools)
 

@@ -49,6 +49,17 @@ def test_get_database_url_strips_secret_value(monkeypatch: pytest.MonkeyPatch) -
     assert get_database_url(settings) == "postgres://u:pw@127.0.0.1:5432/jobetl_test"
 
 
+def test_cv_dirs_resolve_relative_to_repo_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgres://u:pw@h/db")
+    monkeypatch.setenv("CV_ASSETS_DIR", "data/cv-base")
+    monkeypatch.setenv("CV_OUTPUT_DIR", "data/cv-offers")
+    settings = AgentSettings(_env_file=None)  # type: ignore[call-arg]
+    assert settings.cv_assets_dir.is_absolute()
+    assert settings.cv_assets_dir.name == "cv-base"
+    assert settings.cv_output_dir.is_absolute()
+    assert settings.cv_output_dir.name == "cv-offers"
+
+
 def test_agent_model_default_and_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AGENT_MODEL", raising=False)
     settings = _settings(monkeypatch)

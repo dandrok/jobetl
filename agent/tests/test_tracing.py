@@ -78,6 +78,7 @@ def test_start_tracing_passes_keys_and_scrubbing_mask(
         "load_all_profile_briefs",
         lambda: {"ai": "SECRET CV BRIEF", "software": "SECRET SW BRIEF"},
     )
+    monkeypatch.setattr(tracing, "load_optional_mask_texts", lambda path: ["SECRET BULLET BANK"])
     settings = _settings(
         monkeypatch,
         LANGFUSE_TRACING="true",
@@ -94,10 +95,13 @@ def test_start_tracing_passes_keys_and_scrubbing_mask(
     assert captured["tracing_enabled"] is True
 
     masked = captured["mask"](
-        data={"prompt": "SECRET CV BRIEF sk-deepseek sk-lf-test", "nested": ["SECRET SW BRIEF"]}
+        data={
+            "prompt": "SECRET CV BRIEF sk-deepseek sk-lf-test",
+            "nested": ["SECRET SW BRIEF", "BANK: SECRET BULLET BANK"],
+        }
     )
     assert masked["prompt"] == f"{REDACTED_PROFILE_BRIEF} {REDACTED_SECRET} {REDACTED_SECRET}"
-    assert masked["nested"] == [REDACTED_PROFILE_BRIEF]
+    assert masked["nested"] == [REDACTED_PROFILE_BRIEF, f"BANK: {REDACTED_PROFILE_BRIEF}"]
 
 
 def test_start_tracing_status_hides_url_credentials(
@@ -132,6 +136,7 @@ def test_start_tracing_stays_off_when_brief_cannot_be_loaded(
         raise FileNotFoundError("Profile brief not found for 'ai': cv-ai.md")
 
     monkeypatch.setattr(tracing, "load_all_profile_briefs", fail)
+    monkeypatch.setattr(tracing, "load_optional_mask_texts", lambda path: [])
     settings = _settings(
         monkeypatch,
         LANGFUSE_TRACING="true",
@@ -143,6 +148,52 @@ def test_start_tracing_stays_off_when_brief_cannot_be_loaded(
     output = capsys.readouterr().out
     assert "tracing stays off" in output
     assert "cv-ai.md" in output
+
+
+def test_start_tracing_stays_off_when_cv_asset_text_cannot_be_loaded(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    created: list[dict] = []
+    monkeypatch.setattr("langfuse.Langfuse", lambda **kwargs: created.append(kwargs))
+    monkeypatch.setattr(tracing, "load_all_profile_briefs", lambda: {"software": "SW", "ai": "AI"})
+
+    def fail(_path):
+        raise OSError("cannot read bullet-bank.md")
+
+    monkeypatch.setattr(tracing, "load_optional_mask_texts", fail)
+    settings = _settings(
+        monkeypatch,
+        LANGFUSE_TRACING="true",
+        LANGFUSE_PUBLIC_KEY="pk-lf-test",
+        LANGFUSE_SECRET_KEY="sk-lf-test",
+    )
+    assert tracing.start_tracing(settings) is None
+    assert created == []
+    output = capsys.readouterr().out
+    assert "tracing stays off" in output
+    assert "bullet-bank.md" in output
+
+
+def test_start_tracing_stays_off_when_cv_asset_cannot_be_decoded(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    created: list[dict] = []
+    monkeypatch.setattr("langfuse.Langfuse", lambda **kwargs: created.append(kwargs))
+    monkeypatch.setattr(tracing, "load_all_profile_briefs", lambda: {"software": "SW", "ai": "AI"})
+
+    def fail(_path):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(tracing, "load_optional_mask_texts", fail)
+    settings = _settings(
+        monkeypatch,
+        LANGFUSE_TRACING="true",
+        LANGFUSE_PUBLIC_KEY="pk-lf-test",
+        LANGFUSE_SECRET_KEY="sk-lf-test",
+    )
+    assert tracing.start_tracing(settings) is None
+    assert created == []
+    assert "tracing stays off" in capsys.readouterr().out
 
 
 def test_start_tracing_fails_soft_and_redacts_error(

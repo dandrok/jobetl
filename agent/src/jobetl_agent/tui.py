@@ -229,6 +229,9 @@ class JobETLAgentApp(App[None]):
                 if kind == "tool_call":
                     thinking_row.display = True
                     thinking_text.update(f"calling {data}…" if data else "thinking…")
+                elif kind == "status":
+                    thinking_row.display = True
+                    thinking_text.update(data or "thinking…")
                 elif kind == "tool_done":
                     thinking_row.display = True
                     thinking_text.update("thinking…")
