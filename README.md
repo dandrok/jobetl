@@ -152,11 +152,12 @@ The same holds when the exporter itself refuses to start.
 that, and `@opentelemetry/sdk-node` is held on the `0.223.x` line so the bundled OTLP exporter
 stays inside the same range. Bump them together, not one at a time.
 
-## Python Job Agent (v1)
+## Python Job Agent (v1 + tailored CV tool)
 
-`agent/` is a Python 3.15 LangGraph assistant for chatting with the stored jobs. v1 answers
-read-only questions over `public.jobs` (search/filter, exact counts, fetch full listing) and
-explains fit pros/cons against `cv.md` / `cv-ai.md`.
+`agent/` is a Python 3.15 LangGraph assistant for chatting with the stored jobs. It answers
+read-only questions over `public.jobs` (search/filter, exact counts, fetch full listing),
+explains fit pros/cons against `cv.md` / `cv-ai.md`, and generates a verified one-page tailored
+CV for one offer on demand (`create_tailored_cv`).
 
 Preferred interface — Textual TUI with rendered Markdown answers:
 
@@ -173,9 +174,28 @@ and tool-progress status (`calling search_jobs…`). Keys: `/new` (or `Ctrl+N`) 
 thread, `Ctrl+Q` quits, `/quit`/`exit` also exit. A plain line-based CLI remains available:
 `uv run python -m jobetl_agent.cli chat --new-thread`.
 
-- **Tools (read-only):** `search_jobs` (slim rows, never `offer_markdown`), `count_jobs`
+- **Tools (read-only jobs):** `search_jobs` (slim rows, never `offer_markdown`), `count_jobs`
   (exact totals with the same filters), `get_job` (full markdown), `get_profile_brief`
-  (allowlisted `cv.md` / `cv-ai.md`).
+  (allowlisted `cv.md` / `cv-ai.md`), plus `create_tailored_cv(external_id)` which drafts a
+  tailored one-page CV from the Hermes bullet bank + master CV, renders PDF/DOCX via the
+  Hermes `cv_md2pdf.py` script, verifies one-page fit + claim/layout checks (max 2 attempts),
+  and writes `cv.md`, `cv.pdf`, `cv.docx`, upload-named copies, `render-check.txt`,
+  `preview-p1.png`, `metadata.json` under `CV_OUTPUT_DIR`.
+- **CV assets / output:** copy the Hermes `cv-base` files (`bullet-bank.md`, `master-cv.md`,
+  `cv_md2pdf.py`) into gitignored `data/cv-base/` (or set `CV_ASSETS_DIR`, including an
+  absolute vault `_base` path so Hermes updates are picked up live). Output defaults to
+  gitignored `data/cv-offers/<YYYY-MM-DD>-<company>/` with `cv.md`, `cv.pdf`, `cv.docx`,
+  `Patryk_Stusik_CV_<Company>_<Tech>.pdf/.docx`, `render-check.txt`, `preview-p1.png`,
+  `metadata.json` (plus `failed/` when retries are exhausted); set `CV_OUTPUT_DIR` to write
+  into the vault image layout instead. Re-running the same `external_id` reuses its folder.
+  Relative `CV_ASSETS_DIR`/`CV_OUTPUT_DIR` values resolve against the repo root.
+- **CV requirements / privacy:** `create_tailored_cv` needs `offer_markdown` on the job row and
+  refuses to invent a CV when it is missing. The pipeline has stored markdown for newly
+  matched jobs since **2026-07-13**; ~354 older matched rows (June–July 2026) predate that and
+  are not CV-ready. The inner CV draft LLM call deliberately does not inherit Langfuse
+  callbacks so full CV text is not exported; the outer tool call only records verdict/paths.
+  Sensitive CV asset text is masked in other traces alongside the profile briefs. Requires
+  `soffice`/LibreOffice on PATH, plus `python-docx` and `pymupdf` (installed by `uv sync`).
 - **Memory:** conversation threads are persisted in Postgres in the `langgraph` schema
   (`LANGGRAPH_SCHEMA` override allowed).
 - **Env:** uses `DATABASE_URL`, `DEEPSEEK_API_KEY`, optional `AGENT_MODEL`

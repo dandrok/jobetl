@@ -9,9 +9,11 @@ from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
 
 from jobetl_agent.config import AgentSettings, get_database_url
+from jobetl_agent.conversation import get_active_stop_event
+from jobetl_agent.cv.pipeline import create_tailored_cv as run_cv_pipeline
 from jobetl_agent.jobs_repository import JobFilters, count_jobs, get_job, search_jobs
 from jobetl_agent.profile_briefs import load_profile_brief
-from jobetl_agent.security import collect_secret_values, safe_error_message
+from jobetl_agent.security import collect_secret_values, redact_text, safe_error_message
 
 
 class JobFilterArgs(BaseModel):
@@ -51,6 +53,12 @@ class GetJobArgs(BaseModel):
     external_id: str = Field(description="The job's external_id from search_jobs.")
 
 
+class CreateTailoredCvArgs(BaseModel):
+    external_id: str = Field(
+        description="The stored job's external_id from search_jobs (or get_job)."
+    )
+
+
 class GetProfileBriefArgs(BaseModel):
     profile: Literal["software", "ai"] = Field(
         description="Profile lane whose matching brief (CV) to load."
@@ -59,6 +67,18 @@ class GetProfileBriefArgs(BaseModel):
 
 def _dump(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def _redact_payload(value: Any, secret_values: list[str]) -> Any:
+    if isinstance(value, str):
+        return redact_text(value, secret_values)
+    if isinstance(value, dict):
+        return {key: _redact_payload(item, secret_values) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_payload(item, secret_values) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_payload(item, secret_values) for item in value)
+    return value
 
 
 def build_tools(settings: AgentSettings) -> list[BaseTool]:
@@ -154,4 +174,28 @@ def build_tools(settings: AgentSettings) -> list[BaseTool]:
         except Exception as error:
             return _error(error)
 
-    return [search_jobs_tool, count_jobs_tool, get_job_tool, get_profile_brief_tool]
+    @tool("create_tailored_cv", args_schema=CreateTailoredCvArgs)
+    def create_tailored_cv_tool(external_id: str) -> str:
+        """Generate, render and verify a tailored one-page CV (PDF/DOCX/markdown) for one job.
+
+        Use search_jobs first to find the job's external_id. Returns verdict PASS/FAIL and
+        artifact paths; never report success unless verdict is PASS.
+        """
+        try:
+            stop_event = get_active_stop_event()
+            result = (
+                run_cv_pipeline(settings, external_id, stop_event=stop_event)
+                if stop_event is not None
+                else run_cv_pipeline(settings, external_id)
+            )
+            return _dump(_redact_payload(result.to_dict(), secret_values))
+        except Exception as error:
+            return _error(error)
+
+    return [
+        search_jobs_tool,
+        count_jobs_tool,
+        get_job_tool,
+        get_profile_brief_tool,
+        create_tailored_cv_tool,
+    ]

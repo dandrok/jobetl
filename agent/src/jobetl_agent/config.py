@@ -7,7 +7,8 @@ from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _SCHEMA_PATTERN = re.compile(r"^[a-z_][a-z0-9_]*$")
-_REPO_ENV_PATH = Path(__file__).resolve().parents[3] / ".env"
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ENV_PATH = _REPO_ROOT / ".env"
 
 
 def validate_pg_identifier(value: str) -> str:
@@ -40,6 +41,9 @@ class AgentSettings(BaseSettings):
     langfuse_secret_key: SecretStr | None = None
     langfuse_base_url: str = "http://localhost:3100"
 
+    cv_assets_dir: Path = _REPO_ROOT / "data" / "cv-base"
+    cv_output_dir: Path = _REPO_ROOT / "data" / "cv-offers"
+
     @field_validator("database_url")
     @classmethod
     def _non_empty_database_url(cls, value: SecretStr) -> SecretStr:
@@ -51,6 +55,12 @@ class AgentSettings(BaseSettings):
     @classmethod
     def _valid_schema_name(cls, value: str) -> str:
         return validate_pg_identifier(value)
+
+    @field_validator("cv_assets_dir", "cv_output_dir", mode="after")
+    @classmethod
+    def _resolve_cv_path(cls, value: Path) -> Path:
+        expanded = value.expanduser()
+        return expanded if expanded.is_absolute() else (_REPO_ROOT / expanded).resolve()
 
 
 def get_settings() -> AgentSettings:
