@@ -110,12 +110,39 @@ def test_validate_accepts_valid_and_rejects_contract_breaks() -> None:
         validate_cv_markdown(VALID_MD.replace("base_pt: 9.7", "base_pt: 9.7\navailability: now"))
     with pytest.raises(CvDraftError, match="missing section"):
         validate_cv_markdown(VALID_MD.replace("## PROJECTS", "## OTHER"))
+    with pytest.raises(CvDraftError, match="missing section ## PROJECTS"):
+        validate_cv_markdown(VALID_MD.replace("## PROJECTS", "## PROJECTS EXTRA"))
+    with pytest.raises(CvDraftError, match="exact order"):
+        validate_cv_markdown(
+            VALID_MD.replace("## EXPERIENCE", "## TMP")
+            .replace("## PROJECTS", "## EXPERIENCE")
+            .replace("## TMP", "## PROJECTS")
+        )
+    with pytest.raises(CvDraftError, match="exact order"):
+        validate_cv_markdown(VALID_MD + "\n## EXPERIENCE\n### Fake Co — Lead | 2020 – 2021\n- x\n")
     with pytest.raises(CvDraftError, match="EXPERIENCE"):
         validate_cv_markdown(
             VALID_MD.replace("2021 – 2026", "2020 – 2026"),
             master_cv=VALID_MD,
         )
-    validate_cv_markdown(VALID_MD, master_cv=VALID_MD)
+    with pytest.raises(CvDraftError, match="name metadata"):
+        validate_cv_markdown(
+            VALID_MD.replace("name: PATRYK STUSIK", "name: OTHER NAME"),
+            master_cv=VALID_MD,
+        )
+    with pytest.raises(CvDraftError, match="contact metadata"):
+        validate_cv_markdown(
+            VALID_MD.replace(
+                "Warsaw  ·  [github.com/dandrok](https://github.com/dandrok)",
+                "Krakow",
+            ),
+            master_cv=VALID_MD,
+        )
+    # Changing tagline is explicitly allowed while name and contact remain locked.
+    validate_cv_markdown(
+        VALID_MD.replace("tagline: Software Engineer — AI Automation", "tagline: Staff AI"),
+        master_cv=VALID_MD,
+    )
 
 
 def test_draft_cv_uses_injected_model(tmp_path: Path) -> None:

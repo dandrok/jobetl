@@ -130,7 +130,7 @@ def verify_folder(
 
     # --- claim sweep: ad-named tools the bank does not carry ---
     for raw in terms or []:
-        pattern = raw if raw.startswith("\\b") else rf"\b{re.escape(raw)}\b"
+        pattern = raw if raw.startswith("\\b") else rf"(?<!\w){re.escape(raw)}(?!\w)"
         for src, label in ((md, "md"), (text, "pdf")):
             for hit in re.finditer(pattern, src, re.I):
                 context = src[max(0, hit.start() - 45) : hit.end() + 35].replace("\n", " ")

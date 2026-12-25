@@ -139,3 +139,19 @@ def test_verify_omits_cv_excerpts_from_problems(tmp_path: Path) -> None:
         "UNIQUE_PAGE2_SPILL",
     ):
         assert secret not in joined
+
+
+def test_verify_claim_sweep_handles_punctuation_terms_without_subword_false_positives(
+    tmp_path: Path,
+) -> None:
+    md_hit = VALID_MD.replace("- **AI:** LLM APIs.", "- **AI:** C++, C#, and XC++.")
+    folder_hit = _make_folder(tmp_path, "2026-12-22-cpp", md=md_hit)
+    res = verify_folder(folder_hit, terms=["C++", "C#"], strict=True)
+    assert res.passed is False
+    assert any("disallowed term 'C++'" in p for p in res.problems)
+    assert any("disallowed term 'C#'" in p for p in res.problems)
+
+    md_miss = VALID_MD.replace("- **AI:** LLM APIs.", "- **AI:** XC++ only.")
+    folder_miss = _make_folder(tmp_path, "2026-12-22-xcpp", md=md_miss)
+    res_miss = verify_folder(folder_miss, terms=["C++"], strict=True)
+    assert res_miss.passed is True

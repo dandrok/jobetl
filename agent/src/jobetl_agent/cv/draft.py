@@ -173,14 +173,21 @@ def _leading_metadata_block(markdown: str) -> str | None:
     return match.group(1) if match else None
 
 
+def _metadata_field(header: str, key: str) -> str | None:
+    match = re.search(rf"^{re.escape(key)}:[ \t]*(.*?)[ \t]*$", header, re.M)
+    return match.group(1) if match else None
+
+
+def _level_two_headings(markdown: str) -> list[str]:
+    return [line.strip() for line in markdown.splitlines() if line.strip().startswith("## ")]
+
+
 def _experience_entry_lines(markdown: str) -> list[str]:
     in_experience = False
     entries: list[str] = []
     for raw in markdown.splitlines():
         line = raw.strip()
         if line.startswith("## "):
-            if in_experience:
-                break
             in_experience = line == "## EXPERIENCE"
             continue
         if in_experience and line.startswith("### "):
@@ -207,9 +214,14 @@ def validate_cv_markdown(markdown: str, *, master_cv: str | None = None) -> None
             problems.append("availability metadata is not allowed")
     if not any(line.startswith("# ") for line in markdown.splitlines()):
         problems.append("missing `# ` note heading")
-    for section in REQUIRED_SECTIONS:
-        if section not in markdown:
-            problems.append(f"missing section {section}")
+    headings = _level_two_headings(markdown)
+    missing_sections = [section for section in REQUIRED_SECTIONS if section not in headings]
+    for section in missing_sections:
+        problems.append(f"missing section {section}")
+    if not missing_sections and headings != list(REQUIRED_SECTIONS):
+        problems.append(
+            f"sections must appear once in exact order ({', '.join(REQUIRED_SECTIONS)})"
+        )
     if "→" in markdown:
         problems.append("literal arrow `→` is forbidden (renders blank)")
     if "`" in markdown:
@@ -217,6 +229,12 @@ def validate_cv_markdown(markdown: str, *, master_cv: str | None = None) -> None
     if "### " not in markdown:
         problems.append("missing `### Employer — Role | dates` entry line")
     if master_cv is not None:
+        master_header = _leading_metadata_block(master_cv)
+        if master_header is not None and header is not None:
+            for field in ("name", "contact"):
+                expected_val = _metadata_field(master_header, field)
+                if expected_val is not None and _metadata_field(header, field) != expected_val:
+                    problems.append(f"{field} metadata must match master CV verbatim")
         expected_entries = _experience_entry_lines(master_cv)
         if expected_entries and _experience_entry_lines(markdown) != expected_entries:
             problems.append("EXPERIENCE employer/title/date lines must match master CV verbatim")
